@@ -1,0 +1,63 @@
+import json
+import math
+from pathlib import Path
+import sys
+
+import pytest
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import random_formation_layout as layout
+
+
+def test_replay_and_sampling():
+    cases = layout.make_plan(20261127, 30)["cases"]
+    assert cases == layout.make_plan(20261127, 30)["cases"]
+    assert cases[:2] == layout.make_plan(20261127, 2)["cases"]
+    assert len({tuple(map(tuple, c["east_north_m"])) for c in cases}) == 30
+    for c in cases:
+        points = c["east_north_m"]
+        assert c["spawn_min_distance_m"] > 10
+        assert all(math.dist(p, [300, 300]) <= 250 for p in points)
+        # A translated or rotated regular pentagon would have just two pair distances.
+        assert len({round(math.dist(a, b), 3) for i, a in enumerate(points) for b in points[:i]}) > 2
+
+
+def test_rejects_whole_draw_on_boundary(monkeypatch):
+    bad = [[100, 300], [110, 300], [200, 300], [300, 300], [400, 300]]
+    good = [[111, 300], [122, 300], [222, 300], [333, 300], [444, 300]]
+    draws = iter(bad + good)
+    monkeypatch.setattr(layout, "disk_point", lambda rng: next(draws))
+    result = layout.make_case(0, 1)
+    assert result["draws"] == 2 and result["east_north_m"] == good
+
+
+def test_all_rendered_configs_match_frozen_positions(tmp_path):
+    plan = layout.make_plan(20261127, 30)
+    template = yaml.safe_load((layout.CONFIG / "coordinate_point_convergence.yaml").read_text())
+    ref = template["coordinate_transformer_node"]["ros__parameters"]
+    for c in plan["cases"]:
+        out = tmp_path / str(c["case_id"])
+        layout.prepare(plan, c["case_id"], out)
+        assert json.loads((out / "case.json").read_text()) == {**layout.protocol_metadata(), **c}
+        spawn = yaml.safe_load((out / "spawn.yaml").read_text())
+        ros = yaml.safe_load((out / "coordinate.yaml").read_text())["coordinate_transformer_node"]["ros__parameters"]
+        assert ros == {**ref, "spawn_offset_x": [p[0] for p in c["east_north_m"]],
+                       "spawn_offset_y": [p[1] for p in c["east_north_m"]]}
+        assert spawn["total_agent_num"] == 5
+        for i, (x, y) in enumerate(c["east_north_m"]):
+            assert spawn["spawn_positions"][f"px4_{i}"] == dict(x=x, y=y, z=0.83)
+    with pytest.raises(FileExistsError):
+        layout.prepare(plan, 1, tmp_path / "1")
+
+
+def test_invalid_plan_not_launched(tmp_path):
+    plan = layout.make_plan(0, 1)
+    out = tmp_path / "invalid"
+    with pytest.raises(ValueError):
+        layout.prepare(plan, 0, out)
+    points = plan["cases"][0]["east_north_m"]
+    points[0] = points[1]
+    with pytest.raises(ValueError):
+        layout.prepare(plan, 1, out)
+    assert not out.exists()

@@ -87,8 +87,13 @@ fi
 if [[ "${TRAFFIC_PATTERN}" != "point_convergence" \
         && "${TRAFFIC_PATTERN}" != "opposite_edge_crossing" \
         && "${TRAFFIC_PATTERN}" != "formation" \
+        && "${TRAFFIC_PATTERN}" != "formation_random" \
         && "${TRAFFIC_PATTERN}" != "formation_pentagon" ]]; then
-    echo "TRAFFIC_PATTERN must be point_convergence, opposite_edge_crossing, formation, or formation_pentagon"
+    echo "TRAFFIC_PATTERN must be point_convergence, opposite_edge_crossing, formation, formation_random, or formation_pentagon"
+    exit 2
+fi
+if [[ "${TRAFFIC_PATTERN}" != "formation_random" && -n "${FORMATION_PLAN:-}${FORMATION_CASE_ID:-}" ]]; then
+    echo "[run] ERROR: a frozen case requires FLOCKING_LAYOUT=random (formation_random)"
     exit 2
 fi
 
@@ -160,7 +165,7 @@ elif [[ "${TRAFFIC_PATTERN}" == "formation" ]]; then
     TARGET_NORTHS=(0.0 0.0 0.0 0.0 0.0)
     TARGET_EASTS=(0.0 0.0 0.0 0.0 0.0)
     COURSES=(0.0 0.0 0.0 0.0 0.0)
-elif [[ "${TRAFFIC_PATTERN}" == "formation_pentagon" ]]; then
+elif [[ "${TRAFFIC_PATTERN}" == "formation_pentagon" || "${TRAFFIC_PATTERN}" == "formation_random" ]]; then
     SPAWN_CONFIG=${HILS_ROOT}/config/spawn_point_convergence.yaml
     COORDINATE_CONFIG=${HILS_ROOT}/config/coordinate_point_convergence.yaml
     GUIDANCE_CONFIG=${COLLISION_WS}/src/collision_avoidance/config/flocking_params.yaml
@@ -186,6 +191,20 @@ TARGET_EASTS_CSV=${TARGET_EASTS_CSV// /,}
 BAG_DIR=${RESULT_ROOT}/rosbag/${RUN_ID}
 LOG_DIR=${RESULT_ROOT}/log/${RUN_ID}
 mkdir -p "${LOG_DIR}" "$(dirname "${BAG_DIR}")"
+
+if [[ "${TRAFFIC_PATTERN}" == "formation_random" ]]; then
+    : "${FORMATION_PLAN:?Set FORMATION_PLAN to the frozen random layout JSON}"
+    : "${FORMATION_CASE_ID:?Set FORMATION_CASE_ID to a 1-based case number}"
+    if [[ -e "${BAG_DIR}" ]]; then
+        echo "[run] ERROR: result already exists: ${BAG_DIR}"
+        exit 2
+    fi
+    python3 "${SCRIPT_DIR}/random_formation_layout.py" prepare \
+        --plan "${FORMATION_PLAN}" --case "${FORMATION_CASE_ID}" \
+        --output "${LOG_DIR}/initial_layout" || exit 2
+    SPAWN_CONFIG=${LOG_DIR}/initial_layout/spawn.yaml
+    COORDINATE_CONFIG=${LOG_DIR}/initial_layout/coordinate.yaml
+fi
 
 source /opt/ros/humble/setup.bash
 source "${ROS2_WS}/install/setup.bash"

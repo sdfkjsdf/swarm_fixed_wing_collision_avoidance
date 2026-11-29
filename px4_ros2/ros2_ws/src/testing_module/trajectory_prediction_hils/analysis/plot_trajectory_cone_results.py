@@ -194,6 +194,141 @@ def add_horizontal_ellipse(axis, center, covariance):
         fill=False, edgecolor="tab:blue", alpha=0.35, linewidth=1.0))
 
 
+def save_report_support_shell(mean_ned, covariance_ned, horizons, output,
+                              *, title):
+    """PNG/SVG view using the existing interactive shell/cap geometry.
+
+    Display-only support-point sweep, NOT an exact ellipsoid-union boundary
+    or simultaneous 95% confidence tube. Inputs are never modified.
+    """
+    from plot_selected_trajectory_cone_html import (
+        covariance_support_rings, terminal_display_cap)
+    from matplotlib.font_manager import FontProperties
+    from mpl_toolkits.mplot3d import proj3d
+    korean = FontProperties(fname="/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+
+    centers, rings, covariance_plot, tangents, normals = covariance_support_rings(
+        np.asarray(mean_ned), np.asarray(covariance_ned), angular_samples=37)
+    cap = terminal_display_cap(
+        centers[-1], covariance_plot[-1], tangents[-1].copy(),
+        rings[-1], normals[-1])
+    if len(horizons) != len(centers):
+        raise ValueError("mean, covariance and time arrays must match")
+    # Geometry helpers check ellipsoid membership and the shared cap seam.
+    origin = centers[0].copy()
+    centers, rings, cap = centers-origin, rings-origin, cap-origin
+    fig = plt.figure(figsize=(14, 12))
+    grid = fig.add_gridspec(1, 2, width_ratios=(1.55, 1))
+    axis = fig.add_subplot(grid[0], projection="3d")
+    horizontal = fig.add_subplot(grid[1])
+    fig.subplots_adjust(left=.025, right=.965, bottom=.49, top=.90, wspace=.27)
+    axis.set_title("3D view", fontsize=16, pad=16)
+    horizontal.set_title("Horizontal view (East–North)", fontsize=16, pad=16)
+    for surface, color in ((rings, "#4582ad"), (cap, "#a06434")):
+        axis.plot_surface(*np.moveaxis(surface, -1, 0), color=color,
+                          alpha=.10, shade=False, linewidth=0)
+    for k in range(0, len(rings), 3):
+        axis.plot(*rings[k].T, color="#4582ad", lw=.7, alpha=.75)
+    for k in range(0, rings.shape[1]-1, 3):
+        axis.plot(*rings[:,k].T, color="#4582ad", lw=.7, alpha=.75)
+    for k in range(0, len(cap)-1, 2):
+        axis.plot(*cap[k].T, color="#a06434", lw=.85, alpha=.9)
+    for k in range(0, cap.shape[1]-1, 3):
+        axis.plot(*cap[:,k].T, color="#a06434", lw=.85, alpha=.9)
+    axis.plot(*rings[-1].T, color="#a06434", lw=1.25)
+    axis.plot(*centers.T, color="#163d65", lw=2.7)
+    for k in (0,len(centers)-1):
+        axis.scatter(*centers[k], color="#163d65", s=22, depthshade=False)
+        label_point = centers[k] + np.array([0., 0., 1.4])
+        axis.text(*label_point, f"{horizons[k]:g} s", fontsize=10)
+    all_points = np.concatenate((rings.reshape(-1,3), cap.reshape(-1,3)))
+    lower, upper = all_points.min(axis=0), all_points.max(axis=0)
+    span = np.maximum(upper-lower, 1.)
+    for setter, low, high, width in zip(
+            (axis.set_xlim, axis.set_ylim, axis.set_zlim), lower, upper, span):
+        setter(low-.07*width, high+.07*width)
+    axis.set_box_aspect(span*np.array([1.,1.,3.]))
+    axis.view_init(elev=24, azim=-48)
+    axis.set(xlabel="East displacement [m]", ylabel="North displacement [m]",
+             zlabel="Altitude offset [m]")
+    axis.xaxis.labelpad=10; axis.yaxis.labelpad=10; axis.zaxis.labelpad=8
+    for component in (axis.xaxis,axis.yaxis,axis.zaxis):
+        component.set_pane_color((1.,1.,1.,0.))
+        component._axinfo["grid"]["color"]=(.6,.6,.6,.2)
+    # Project the SAME mesh and cap onto East–North; no new cone approximation.
+    from matplotlib.collections import PolyCollection
+    for surface, color in ((rings, "#4582ad"), (cap, "#a06434")):
+        xy = surface[:,:,:2]
+        faces = np.stack((xy[:-1,:-1],xy[1:,:-1],xy[1:,1:],xy[:-1,1:]),axis=2)
+        horizontal.add_collection(PolyCollection(
+            faces.reshape(-1,4,2),facecolors=color,edgecolors="none",alpha=.06))
+        for k in range(0,len(surface),3):
+            horizontal.plot(*surface[k,:,:2].T,color=color,lw=.6,alpha=.35)
+        for k in range(0,surface.shape[1]-1,3):
+            horizontal.plot(*surface[:,k,:2].T,color=color,lw=.6,alpha=.45)
+    horizontal.plot(*centers[:,:2].T,color="#163d65",lw=2.4)
+    for k in matched_sample_indices(len(centers)):
+        horizontal.scatter(*centers[k,:2],color="#163d65",s=23,zorder=5)
+        horizontal.annotate(f"{horizons[k]:g} s",centers[k,:2],xytext=(10,-2),
+                            textcoords="offset points",fontsize=10,zorder=6)
+    horizontal.set(xlabel="East displacement [m]",ylabel="North displacement [m]",
+                   xlim=(lower[0]-.12*span[0],upper[0]+.22*span[0]),
+                   ylim=(lower[1]-.06*span[1],upper[1]+.07*span[1]))
+    horizontal.set_aspect("equal",adjustable="box")
+    horizontal.grid(alpha=.2)
+    horizontal.spines["top"].set_visible(False)
+    horizontal.spines["right"].set_visible(False)
+    fig.suptitle(title,
+                 fontproperties=korean,fontsize=23,y=.975)
+    # Large equations below BOTH views, with Korean symbol definitions.
+    def ko(x,y,text,size=13,**kwargs):
+        return fig.text(x,y,text,fontproperties=korean,fontsize=size,**kwargs)
+    fig.add_artist(Line2D([.055,.95],[.449,.449],transform=fig.transFigure,color=".8",lw=.8))
+    ko(.055,.419,"① EKF 공분산을 예측 상태로 변환",17)
+    fig.text(.075,.375,r"$P_0=J\,P_{\mathrm{EKF}}\,J^{T}$",fontsize=24)
+    ko(.055,.339,r"$P_{\mathrm{EKF}}$: PX4 자세·속도·위치 오차 공분산 (9×9)")
+    ko(.055,.310,r"$P_0$: 예측 모델의 초기 상태 공분산 (7×7)")
+    ko(.055,.281,r"$J$: EKF 상태 → 예측 상태 변환의 Jacobian")
+    ko(.055,.252,"현재 상태 추정의 불확실성을 예측 모델로 옮깁니다.")
+
+    ko(.53,.419,"② 평균 궤적을 따라 공분산 전파",17)
+    fig.text(.545,.375,r"$P_{k+1}=A_k P_k A_k^{T}+Q_c\Delta t$",fontsize=22)
+    fig.text(.545,.320,r"$A_k=\left.\frac{\partial F_{\Delta t}(x,u)}{\partial x}\right|_{x=\hat{x}_k}$",fontsize=21)
+    ko(.53,.280,r"$P_k$: 시점 $k$의 상태 공분산    $Q_c$: 과정잡음 공분산 밀도")
+    ko(.53,.251,r"$A_k$: RK4 전이함수 $F_{\Delta t}$의 수치 Jacobian")
+    ko(.53,.222,r"$\hat{x}_k$: 예측 평균 상태    $u$: 제어입력    $\Delta t$: 적분 간격 (0.1 s)")
+
+    fig.add_artist(Line2D([.055,.95],[.199,.199],transform=fig.transFigure,color=".8",lw=.8))
+    ko(.055,.171,"③ 위치 공분산으로 시점별 불확실성 타원체 구성",17)
+    fig.text(.5,.126,
+             r"$\mathcal{E}_k=\left\{\mathbf{p}:\ (\mathbf{p}-\hat{\mathbf{p}}_k)^{T}\Sigma_{p,k}^{-1}(\mathbf{p}-\hat{\mathbf{p}}_k)\leq 7.8147\right\}$",
+             fontsize=23,ha="center")
+    ko(.055,.087,r"$\hat{\mathbf{p}}_k$: 예측 평균 위치    $\mathbf{p}$: 영역 내 위치    $\Sigma_{p,k}$: 위치 공분산 (3×3)")
+    ko(.055,.058,r"$\mathcal{E}_k$: 시점 $k$의 위치 불확실성 타원체    7.8147: 3차원 가우시안 근사의 95% 기준값")
+    ko(.055,.028,"그물 표면은 시점별 타원체를 연결한 표시이며, 끝단 cap은 마지막 타원체로 닫은 부분입니다.")
+    # Attach arrows to projected 3-D coordinates, not guessed image pixels.
+    fig.canvas.draw()
+    # Keep labels in the surrounding whitespace. Point at the exposed start
+    # of the mean and the upper shell/cap boundary, not through the mesh body.
+    for text,point,label_position in (
+            ("예측 평균 궤적",centers[0],(.048,.740)),
+            ("불확실성 Cone",rings[len(rings)//2,0],(.215,.850)),
+            ("끝단 cap",cap[len(cap)//2,0],(.415,.850))):
+        px,py,_ = proj3d.proj_transform(*point,axis.get_proj())
+        axis.annotate(text,xy=(px,py),xycoords="data",xytext=label_position,
+                      textcoords="figure fraction",fontproperties=korean,fontsize=14,
+                      ha="left" if text == "예측 평균 궤적" else "center",
+                      arrowprops={"arrowstyle":"-|>","color":".2","lw":1.15,
+                                  "mutation_scale":13,"shrinkA":7,"shrinkB":5},
+                      bbox={"facecolor":"white","edgecolor":"none","alpha":.9,"pad":2},
+                      annotation_clip=False,zorder=20)
+    for suffix in (".png", ".svg"):
+        # Embed Korean glyph paths in SVG for portable report insertion.
+        with matplotlib.rc_context({"svg.fonttype":"path"}):
+            fig.savefig(Path(output).with_suffix(suffix),dpi=250,facecolor="white")
+    plt.close(fig)
+
+
 def matched_sample_indices(point_count: int):
     """Return four common array indices spanning the evaluated horizon."""
     return np.unique(np.rint(np.linspace(0, point_count - 1, 4)).astype(int))

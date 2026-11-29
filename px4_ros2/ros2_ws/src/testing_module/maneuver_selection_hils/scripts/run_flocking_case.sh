@@ -30,8 +30,10 @@ if [[ "${FLOCKING_LAYOUT}" == "line" ]]; then
     export TRAFFIC_PATTERN=flocking
 elif [[ "${FLOCKING_LAYOUT}" == "pentagon" ]]; then
     export TRAFFIC_PATTERN=flocking_pentagon
+elif [[ "${FLOCKING_LAYOUT}" == "random" ]]; then
+    export TRAFFIC_PATTERN=formation_random
 else
-    echo "FLOCKING_LAYOUT must be line or pentagon"
+    echo "FLOCKING_LAYOUT must be line, pentagon, or random"
     exit 2
 fi
 MODE=${1:-avoidance}

@@ -200,6 +200,31 @@ timestamp reset.
 scripts/run_flocking_case.sh avoidance
 ```
 
+For the position-only `standard_vtol` series, freeze one plan **before** running
+any flights. Each case independently places five aircraft uniformly in the
+250 m disk centred at (east 300 m, north 300 m); reject a whole draw if any
+ground-spawn centre distance is at or below 10 m. Heading, spawn height,
+airframe, wind and control policy are unchanged. This is not a filter on
+later encounters: keep takeoff/transition failures and non-convergent runs in
+the trial count. No intentional communication delay is requested. Use the
+usual hybrid network/image environment for a Pi run.
+
+```bash
+# From maneuver_selection_hils. Only the first command creates fixtures; no flight.
+python3 scripts/random_formation_layout.py plan --seed 20261127 --count 30 \
+  --output result/initial_conditions/standard_vtol_30.json
+# When ready to fly an individual case (choose a fresh RUN_ID for repeats):
+FLOCKING_LAYOUT=random FORMATION_PLAN="$PWD/result/initial_conditions/standard_vtol_30.json" \
+  FORMATION_CASE_ID=1 RUN_ID=random_xy_01 RUN_DURATION_SECONDS=225 \
+  scripts/run_hybrid_1rpi_4local_case.sh avoidance
+```
+
+The selected positions, seed and both simulator/transformer YAMLs are saved in
+`result/log/<RUN_ID>/initial_layout/`. The saved JSON, not a fresh RNG draw,
+determines the coordinates in each replay. Ground spawn and the first instant
+all five are in Formation are different: report both separately when assessing
+initial safety. The legacy line and pentagon cases remain the defaults.
+
 Use `AMAC_POLICY_CONFIG=/absolute/path/to/another.yaml` to run a separately
 recorded calibration. The public sources do not disclose those two numerical
 margins, so every override remains a project parameter rather than a Lockheed
