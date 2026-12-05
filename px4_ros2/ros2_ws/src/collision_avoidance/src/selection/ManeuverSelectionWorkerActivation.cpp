@@ -532,12 +532,10 @@ ManeuverSelectionWorker::evaluateReturnSafety(
 }
 
 bool ManeuverSelectionWorker::allPeersConfirmPostRelease(
-    std::uint64_t now_us) const noexcept
+    std::uint64_t now_us, std::uint64_t activation_us) const noexcept
 {
-    // Post-release safety is a fresh nominal-trajectory result, not a selected
-    // avoidance-tuple result.  Component membership may change selection
-    // epochs without changing that nominal safety fact, so freshness and the
-    // peer's explicit safe result are the complete release contract here.
+    // A vote must describe a return evaluated during this avoidance episode.
+    // Peers may still independently advance their candidate-selection epochs.
     for (int aircraft = 0;
          aircraft < m_params.total_agent_count; ++aircraft) {
         if (aircraft == m_params.vehicle_id) {
@@ -547,7 +545,7 @@ bool ManeuverSelectionWorker::allPeersConfirmPostRelease(
             static_cast<std::size_t>(aircraft)];
         if (!cache.valid || !cache.decision.post_release_evaluated
             || !cache.decision.post_release_safe
-            || cache.decision.post_release_evaluation_timestamp_us == 0
+            || cache.decision.post_release_evaluation_timestamp_us <= activation_us
             || cache.decision.post_release_evaluation_timestamp_us > now_us
             || now_us - cache.decision.post_release_evaluation_timestamp_us
                 > m_params.maximum_belief_delay_us) {
@@ -836,7 +834,7 @@ void ManeuverSelectionWorker::updateActivationState(
     if (previous_status.active) {
         decision.post_release_peer_confirmed =
             sample.valid && return_safety.safe_to_return
-            && allPeersConfirmPostRelease(now_us);
+            && allPeersConfirmPostRelease(now_us, previous_status.activation_timestamp_us);
         if (decision.post_release_peer_confirmed) {
             // Project release-consistency guard, not a published Lockheed
             // termination equation: do not release into an already-triggered

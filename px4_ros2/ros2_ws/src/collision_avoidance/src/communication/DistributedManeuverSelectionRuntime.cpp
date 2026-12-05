@@ -29,7 +29,7 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
     int vehicle_id,
     int total_agent_count,
     const selection::ManeuverSelectionWorkerParams & worker_params,
-    DecisionCallback decision_callback)
+    DecisionCallback decision_callback, PeerIntentCallback peer_intent_callback)
 : m_node(node),
   m_vehicle_id(vehicle_id),
   m_total_agent_count(total_agent_count),
@@ -92,8 +92,9 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
             std::make_unique<TrajectoryIntentSubscription>(
                 m_node,
                 remote_intent_topic,
-                [this, remote_vehicle_id](
+                [this, remote_vehicle_id, peer_intent_callback](
                     const estimation::TrajectoryIntentPacket & packet) {
+                    if (peer_intent_callback) peer_intent_callback(remote_vehicle_id, packet);
                     if (!m_worker.pushRemoteIntent(
                             remote_vehicle_id, packet)) {
                         RCLCPP_WARN_THROTTLE(

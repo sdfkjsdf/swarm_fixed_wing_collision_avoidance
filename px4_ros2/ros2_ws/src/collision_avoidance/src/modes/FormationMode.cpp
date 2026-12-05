@@ -4,6 +4,7 @@
 #include <collision_avoidance/communication/StoppedObservationExport.hpp>
 
 #include <limits>
+#include <stdexcept>
 #include <chrono>
 
 using namespace px4_msgs::msg;
@@ -49,24 +50,45 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
             "/common/px4_" + std::to_string(n) + "/trans_vehicle_odometry",
             qos,
             [this, n](const VehicleOdometry::UniquePtr msg) {
+                const auto sample = msg->timestamp_sample ? msg->timestamp_sample : msg->timestamp;
+                if (!sample || msg->pose_frame != VehicleOdometry::POSE_FRAME_NED
+                    || msg->velocity_frame != VehicleOdometry::VELOCITY_FRAME_NED) return;
+                const collision_avoidance::estimation::PoseVel measured{
+                    Eigen::Map<const Eigen::Vector3f>(msg->position.data()),
+                    Eigen::Map<const Eigen::Vector3f>(msg->velocity.data())};
+                if (!measured.pos.allFinite() || !measured.vel.allFinite()) return;
+                if (n != m_vehicle_id) {
+                    if (!m_self_sample_us || sample > m_self_sample_us + collision_avoidance::formation::PeerTrack::lifetime_us
+                        || sample <= m_peer_tracks_mt[n].odometryTime()) return;
+                    m_peer_tracks_mt[n].observeOdometry(sample, measured, msg->reset_counter);
+                    m_agent_updated_mt[n] = true;
+                    queueFormationSnapshot();
+                    return;
+                }
+                if (sample <= m_self_sample_us) return;
+                m_self_sample_us = sample;
+                if (m_leader_follower && m_leader_follower->orbitEnabled()) {
+                    const float floor = collision_avoidance::control::measuredBankMinimumEas(
+                        msg->q, m_minimum_level_eas, m_maximum_eas);
+                    if (std::isfinite(floor)) m_orbit_measured_bank_min_eas_mt = floor;
+                }
+                if (!m_first_self_sample_us) m_first_self_sample_us = sample;
                 m_state_for_control_mt[n].check_vehicle_id  = n;
                 m_state_for_control_mt[n].position          = msg->position;
                 m_state_for_control_mt[n].velocity          = msg->velocity;
                 m_state_for_control_mt[n].position_variance = msg->position_variance;
                 m_state_for_control_mt[n].velocity_variance = msg->velocity_variance;
-                m_state_for_control_mt[n].timestamp         = 0.0;
-                if (n == m_vehicle_id) {
-                    m_latest_self_state_timestamp_us_mt = msg->timestamp;
-                    m_latest_self_state_received_steady_us_mt =
-                        std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch()).count();
-                }
+                m_state_for_control_mt[n].timestamp         = sample * 1e-6;
+                m_latest_self_state_timestamp_us_mt = msg->timestamp;
+                m_latest_self_state_received_steady_us_mt =
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
 
                 /* ── alt_hold P-제어 reference 캡처 ──
                    self 의 첫 유효 odometry 시 한 번만 캡처. onActivate 가 valid=false
                    로 리셋해두므로, 매 활성화마다 새로운 reference 가 잡힘.
                    캡처 NED z (보통 음수, takeoff 후). */
-                if (n == m_vehicle_id && !m_ref_pos_d_valid_mt &&
+                if (!m_ref_pos_d_valid_mt &&
                     std::isfinite(msg->position[2])) {
                     m_ref_pos_d_mt       = msg->position[2];
                     m_ref_pos_d_valid_mt = true;
@@ -76,20 +98,7 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
                 }
 
                 m_agent_updated_mt[n] = true;
-
-                bool all_updated = true;
-                for (int i = 0; i < m_total_agent_num; i++) {
-                    if (!m_agent_updated_mt[i]) { all_updated = false; break; }
-                }
-
-                if (all_updated) {
-                    collision_avoidance::types::ControlSnapshot snapshot{};
-                    snapshot.num_agents = m_total_agent_num;
-                    snapshot.agents     = m_state_for_control_mt;
-                    m_input_queue_mt2rt.try_push(snapshot);
-                    m_agent_updated_mt.fill(false);
-                }
-     
+                queueFormationSnapshot();
             });
 
 
@@ -132,6 +141,7 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
     const float gravity_mps2 = declare_or_get("gravity", 9.80665f);
 
     m_minimum_level_eas = flocking_params.airspeed_min;
+    m_maximum_eas = flocking_params.airspeed_max;
     m_gravity = gravity_mps2;
 
     m_flocking = std::make_unique<FlockingGuidance>(
@@ -140,9 +150,29 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
     if (!_node.has_parameter("test_guidance_mode")) {
         _node.declare_parameter<std::string>("test_guidance_mode", "formation");
     }
-    m_point_convergence_test_mode =
-        _node.get_parameter("test_guidance_mode").as_string()
-        == "point_convergence";
+    const auto guidance_mode = _node.get_parameter("test_guidance_mode").as_string();
+    m_point_convergence_test_mode = guidance_mode == "point_convergence";
+    if (guidance_mode == "leader_follower" || guidance_mode == "leader_follower_orbit") {
+        if (m_total_agent_num > 5) {
+            throw std::invalid_argument("leader_follower supports leader 0 and up to four follower slots");
+        }
+        m_leader_follower = std::make_unique<collision_avoidance::guidance::LeaderFollowerGuidance>(
+            declare_or_get("preflight_desired_ground_speed_mps", 15.0F),
+            flocking_params.airspeed_min, flocking_params.airspeed_max,
+            flocking_params.max_roll_deg, gravity_mps2);
+        if (guidance_mode == "leader_follower_orbit") {
+            collision_avoidance::guidance::LeaderFollowerGuidance::Orbit orbit;
+            orbit.north_m = declare_or_get("orbit_center_north_m", orbit.north_m);
+            orbit.east_m = declare_or_get("orbit_center_east_m", orbit.east_m);
+            orbit.radius_m = declare_or_get("orbit_radius_m", orbit.radius_m);
+            orbit.cruise_before_join_s = declare_or_get("orbit_cruise_before_join_s", orbit.cruise_before_join_s);
+            orbit.initial_course_rad = declare_or_get("preflight_desired_course_rad", 0.F);
+            m_leader_follower->setOrbit(orbit);
+            RCLCPP_INFO(_node.get_logger(), "[Formation] orbit N=%.3f E=%.3f R=%.3f cruise_s=%.3f",
+                        orbit.north_m, orbit.east_m, orbit.radius_m, orbit.cruise_before_join_s);
+        }
+        RCLCPP_INFO(_node.get_logger(), "[Formation] %s vehicle=%d leader=0", guidance_mode.c_str(), m_vehicle_id);
+    }
     collision_avoidance::guidance::PointConvergenceGuidance::Parameters
         point_params;
     point_params.target_north_m = declare_or_get("point_target_north_m", 300.0F);
@@ -167,7 +197,7 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
         flocking_params.desired_distance, flocking_params.neighbor_count,
         flocking_params.integration_dt);
     RCLCPP_INFO(_node.get_logger(),
-        "[Formation] Airframe spec: airspeed=[%.1f,%.1f] hr_climb=%.1f hr_sink=%.1f roll_max=%.1f",
+        "[Formation] Airframe spec: airspeed=[%.9g,%.9g] hr_climb=%.1f hr_sink=%.1f roll_max=%.1f",
         flocking_params.airspeed_min, flocking_params.airspeed_max,
         flocking_params.height_rate_max_climb,
         flocking_params.height_rate_max_sink,
@@ -190,6 +220,46 @@ FormationMode::~FormationMode()
     if (m_rt_thread_mt.joinable()) { m_rt_thread_mt.join(); }
 }
 
+void FormationMode::queueFormationSnapshot()
+{
+    using collision_avoidance::formation::PeerTrack;
+    if (!m_agent_updated_mt[m_vehicle_id]) return;
+    // A newer cooperative state can supply a peer whose odometry was delayed.
+    // A completely lost peer stops gating the snapshot when its track expires.
+    for (int peer = 0; peer < m_total_agent_num; ++peer) {
+        // Leader-follower only needs the leader track, evaluated at each ownship update.
+        if (m_leader_follower) break;
+        if (m_agent_updated_mt[peer] || m_peer_tracks_mt[peer].hasExecutionAfterOdometryAt(m_self_sample_us)) continue;
+        auto last = m_peer_tracks_mt[peer].odometryTime();
+        if (!last) last = m_first_self_sample_us;
+        if (m_self_sample_us <= last || m_self_sample_us - last < PeerTrack::lifetime_us) return;
+    }
+    collision_avoidance::types::ControlSnapshot snapshot{};
+    snapshot.num_agents = m_total_agent_num;
+    snapshot.agents[m_vehicle_id] = m_state_for_control_mt[m_vehicle_id];
+    for (int peer = 0; peer < m_total_agent_num; ++peer) {
+        if (peer == m_vehicle_id || (m_leader_follower && peer != 0)) continue;
+        collision_avoidance::estimation::PoseVel predicted;
+        if (m_peer_tracks_mt[peer].at(m_self_sample_us, m_peer_predictor, predicted)
+            == PeerTrack::Model::Unavailable) continue;
+        auto & state = snapshot.agents[peer];
+        Eigen::Map<Eigen::Vector3f>(state.position.data()) = predicted.pos;
+        Eigen::Map<Eigen::Vector3f>(state.velocity.data()) = predicted.vel;
+        state.update_state = true;
+    }
+    m_input_queue_mt2rt.try_push(snapshot);
+    m_agent_updated_mt.fill(false);
+}
+
+void FormationMode::observePeerIntent(
+    int peer, const collision_avoidance::estimation::TrajectoryIntentPacket & packet)
+{
+    if (m_self_sample_us && packet.source_timestamp_us <= m_self_sample_us
+            + collision_avoidance::formation::PeerTrack::lifetime_us) {
+        m_peer_tracks_mt[peer].observeIntent(packet);
+    }
+}
+
 void FormationMode::onActivate()
 {
     RCLCPP_INFO(_node.get_logger(),
@@ -198,6 +268,8 @@ void FormationMode::onActivate()
 
     /* main thread 는 V_desired 를 직접 건드리지 않음. rt_thread 에 재초기화 신호만 보냄. */
     m_reinit_vdesired_mt2rt.store(true);
+    m_orbit_override_published_mt = false;
+    m_orbit_measured_bank_min_eas_mt = NAN;
 
     /* main thread 의 hold-last 상태 초기화 — 새 활성화 사이클에서는 처음부터 다시 */
     m_has_last_output_mt = false;
@@ -242,8 +314,7 @@ void FormationMode::updateSetpoint(float /*dt_s*/)
             wind_e,
             0.0F,
             m_air_density_mt);
-        return collision_avoidance::control::applyTurnMinimumEquivalentAirspeed(
-            raw_eas, m_minimum_level_eas, lateral_acceleration, m_gravity);
+        return protectedEas(raw_eas, lateral_acceleration);
     };
 
     /* (0) VTOL 고정익 모드 확인 — FW 가 아니면 TECS 미작동 가능 */
@@ -305,6 +376,13 @@ void FormationMode::updateSetpoint(float /*dt_s*/)
         return;
     }
 
+    if (m_orbit_override_published_mt) {
+        RCLCPP_INFO(_node.get_logger(), "[Formation] orbit command handoff nominal active=%d reason=%u",
+                    m_maneuver_decision_mt.activation_requested,
+                    static_cast<unsigned>(m_maneuver_decision_mt.deactivation_reason));
+        m_orbit_override_published_mt = false;
+    }
+
     if (!m_has_last_output_mt) {
         recordPublishedSetpoint(0.0F, 0.0F, false);
         /* (3) 활성화 직후 rt_thread 가 아직 첫 결과를 push 못함 → cruise fallback */
@@ -349,6 +427,8 @@ void FormationMode::updateSetpoint(float /*dt_s*/)
         px4_ros2::FwLateralLongitudinalSetpoint sp;
         sp.withLateralAcceleration(m_last_output_mt.lateral_acceleration)
           .withEquivalentAirspeed(v_cmd_eas);
+        if (m_leader_follower && m_leader_follower->orbitEnabled() && std::isfinite(m_cruise_altitude_amsl))
+            sp.withAltitude(m_cruise_altitude_amsl);
         collision_avoidance::selection::ManeuverBudgetTrace trace;
         if (m_budget_records) collision_avoidance::selection::stampBudgetTrace(trace);
         _fw_setpoint->update(sp);
@@ -388,6 +468,14 @@ void FormationMode::setManeuverSelectionDecision(
     }
 }
 
+float FormationMode::protectedEas(float raw_eas, float lateral_acceleration) const
+{
+    const float command = collision_avoidance::control::applyTurnMinimumEquivalentAirspeed(
+        raw_eas, m_minimum_level_eas, lateral_acceleration, m_gravity);
+    // During roll-out the aircraft can still be banked after the requested turn relaxes.
+    return std::isfinite(command) ? std::fmax(command, m_orbit_measured_bank_min_eas_mt) : command;
+}
+
 void FormationMode::publishAvoidanceSetpoint()
 {
     float course = m_initial_course;
@@ -409,15 +497,19 @@ void FormationMode::publishAvoidanceSetpoint()
             m_wind_n_mt2rt.load(std::memory_order_relaxed),
             m_wind_e_mt2rt.load(std::memory_order_relaxed),
             0.0F, m_air_density_mt);
-    const float v_cmd_eas =
-        collision_avoidance::control::applyTurnMinimumEquivalentAirspeed(
-            raw_eas, m_minimum_level_eas, lateral_acceleration, m_gravity);
+    const float v_cmd_eas = protectedEas(raw_eas, lateral_acceleration);
     px4_ros2::FwLateralLongitudinalSetpoint sp;
     sp.withLateralAcceleration(lateral_acceleration)
       .withEquivalentAirspeed(v_cmd_eas);
+    if (m_leader_follower && m_leader_follower->orbitEnabled() && std::isfinite(m_cruise_altitude_amsl))
+        sp.withAltitude(m_cruise_altitude_amsl);
     collision_avoidance::selection::ManeuverBudgetTrace trace;
     if (m_budget_records) collision_avoidance::selection::stampBudgetTrace(trace);
     _fw_setpoint->update(sp);
+    if (m_leader_follower && m_leader_follower->orbitEnabled() && !m_orbit_override_published_mt) {
+        RCLCPP_INFO(_node.get_logger(), "[Formation] orbit command handoff avoidance");
+        m_orbit_override_published_mt = true;
+    }
     recordPublishedSetpoint(v_cmd_ground, lateral_acceleration, true);
     traceSetpoint(trace.wall_ns, trace.steady_ns, true, lateral_acceleration,
                   v_cmd_ground, v_cmd_eas);
@@ -487,6 +579,7 @@ void FormationMode::rt_loop()
         /* (0) 활성화 직후 재초기화 신호 처리 */
         if (m_reinit_vdesired_mt2rt.exchange(false)) {
             first_push_done = false;
+            if (m_leader_follower) m_leader_follower->reset();
         }
 
         std::optional<collision_avoidance::types::ControlSnapshot> input_state =
@@ -524,7 +617,7 @@ void FormationMode::rt_loop()
         /* (2) others 를 정적 버퍼 m_others_buf_rt 에 채움 — heap 할당 0 */
         int num_others = 0;
         for (int i = 0; i < snapshot.num_agents; i++) {
-            if (i == self_idx) continue;
+            if (i == self_idx || !snapshot.agents[i].update_state) continue;
             if (num_others >= static_cast<int>(
                     collision_avoidance::types::kMaxAgents)) break;  /* 안전 가드 */
             collision_avoidance::types::AgentState & s = m_others_buf_rt[num_others];
@@ -549,11 +642,17 @@ void FormationMode::rt_loop()
                                           ? m_ref_pos_d_mt
                                           : std::nanf("");
 
-        const collision_avoidance::types::FwSetpoint out =
-            m_point_convergence_test_mode && m_point_convergence
-            ? m_point_convergence->computeFwSetpoint(self, height_setpoint)
-            : m_flocking->computeFwSetpoint(
-                self, m_others_buf_rt, num_others, height_setpoint);
+        collision_avoidance::types::FwSetpoint out;
+        if (m_leader_follower) {
+            const bool was_joining = m_leader_follower->joining();
+            out = m_leader_follower->compute(snapshot, self_idx, height_setpoint);
+            if (!was_joining && m_leader_follower->joining())
+                RCLCPP_INFO(_node.get_logger(), "[Formation] cruise complete, rear slot pursuit started");
+        } else if (m_point_convergence_test_mode) {
+            out = m_point_convergence->computeFwSetpoint(self, height_setpoint);
+        } else {
+            out = m_flocking->computeFwSetpoint(self, m_others_buf_rt, num_others, height_setpoint);
+        }
 
 
 

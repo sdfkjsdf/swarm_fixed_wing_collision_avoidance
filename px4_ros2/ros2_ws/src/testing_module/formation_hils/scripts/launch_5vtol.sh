@@ -59,9 +59,9 @@ fi
 declare -a SPAWN_X SPAWN_Y SPAWN_Z
 for i in $(seq 0 $((NUM_VEHICLES-1))); do
     line=$(grep "px4_${i}:" "$CONFIG_FILE")
-    SPAWN_X[$i]=$(echo "$line" | sed "s/.*x: *\([0-9.]*\).*/\1/")
-    SPAWN_Y[$i]=$(echo "$line" | sed "s/.*y: *\([0-9.]*\).*/\1/")
-    SPAWN_Z[$i]=$(echo "$line" | sed "s/.*z: *\([0-9.]*\).*/\1/")
+    SPAWN_X[$i]=$(echo "$line" | sed "s/.*x: *\([-0-9.]*\).*/\1/")
+    SPAWN_Y[$i]=$(echo "$line" | sed "s/.*y: *\([-0-9.]*\).*/\1/")
+    SPAWN_Z[$i]=$(echo "$line" | sed "s/.*z: *\([-0-9.]*\).*/\1/")
 done
 
 # ros_params.yaml에서 오프셋 읽기
@@ -101,10 +101,14 @@ sleep 2
 source Tools/simulation/gazebo-classic/setup_gazebo.bash \
     "${PX4_DIR}" "${PX4_DIR}/build/px4_sitl_default"
 
+gazebo_seed_args=()
+if [[ -n "${GAZEBO_SEED:-}" ]]; then
+    gazebo_seed_args=(--seed "${GAZEBO_SEED}")
+fi
 if [ "$GUI_MODE" = "show" ]; then
-    gazebo Tools/simulation/gazebo-classic/sitl_gazebo-classic/worlds/empty.world --verbose &
+    gazebo Tools/simulation/gazebo-classic/sitl_gazebo-classic/worlds/empty.world "${gazebo_seed_args[@]}" --verbose &
 else
-    gzserver Tools/simulation/gazebo-classic/sitl_gazebo-classic/worlds/empty.world --verbose &
+    gzserver Tools/simulation/gazebo-classic/sitl_gazebo-classic/worlds/empty.world "${gazebo_seed_args[@]}" --verbose &
 fi
 sleep 5
 
@@ -112,8 +116,17 @@ build_path="${PX4_DIR}/build/px4_sitl_default"
 src_path="${PX4_DIR}"
 
 for i in $(seq 0 $((NUM_VEHICLES-1))); do
-    mkdir -p $build_path/rootfs/$i
-    pushd $build_path/rootfs/$i > /dev/null
+    instance_dir="${PX4_SIM_INSTANCE_ROOT:-$build_path/rootfs}/$i"
+    mkdir -p "$instance_dir" || exit 1
+    if [[ -n "${PX4_SIM_INSTANCE_ROOT:-}" && ! -e "$instance_dir/parameters.bson" ]]; then
+        # Start with the bench calibration, then keep all writes and logs local to this run.
+        for file in parameters.bson parameters_backup.bson; do
+            if [[ -f "$build_path/rootfs/$i/$file" ]]; then
+                cp "$build_path/rootfs/$i/$file" "$instance_dir/$file" || exit 1
+            fi
+        done
+    fi
+    pushd "$instance_dir" > /dev/null || exit 1
 
     PX4_HOME_LAT=47.397742 PX4_HOME_LON=8.545594 PX4_HOME_ALT=488.0 \
     PX4_UXRCE_DDS_NS=px4_$i PX4_UXRCE_DDS_PORT=$((8888+i)) PX4_SIM_MODEL=gazebo-classic_standard_vtol \

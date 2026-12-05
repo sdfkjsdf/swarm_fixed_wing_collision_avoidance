@@ -237,3 +237,97 @@ separation to 9.502 m, but did not meet the 10 m DSD, and a point-collision
 stress run reached 2.684 m. These are recorded failures, not evidence for
 profile promotion; see
 `md_file/LOCKHEED_FLOCKING_THREATWISE_INTEGRATION_PLAN.md`.
+
+### Leader–follower crossing experiment
+
+Select `test_guidance_mode=leader_follower` to use the horizontal guidance from
+`fixed_wing_uav_0213`. Aircraft 0 flies straight at the preflight cruise speed.
+In its ground-track frame, aircraft 1 and 2 track the +45° slots at 50 and
+100 m, and 3 and 4 track the −45° slots at 50 and 100 m. Positive forward
+offsets reproduce the original geometry. Followers use the time-aligned
+leader track already available in FormationMode. They compute the LOS from
+along-track and cross-track errors and cross-track error rate, retaining the
+original lookahead and smooth roll limit. The reference's speed target goes
+to the existing PX4 speed adapter. Leader track angle and rate are derived
+from horizontal velocity. A follower with no usable leader enters the existing
+cruise fallback and resets its course-rate history.
+
+The test uses five simulated vehicles on one machine. The near followers
+start on opposite sides of their assigned slots. The two conditions use the
+same spawn, initial courses, Gazebo seed, 10 m desired separation and AMAC
+policy. Baseline computes decisions in shadow mode. Avoidance also applies
+the selected commands. The test uses neither a potential field nor a packet
+delay relay.
+
+Run these commands from the ROS workspace with the simulation bench idle.
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --packages-select collision_avoidance --symlink-install
+source install/setup.bash
+hils=src/testing_module/maneuver_selection_hils
+export RESULT_ROOT="$PWD/leader_follower_results" GAZEBO_SEED=21301 LEADER_FOLLOWER_SCENARIO=straight
+RUN_ID=lf_baseline bash "$hils/scripts/run_leader_follower_case.sh" baseline
+RUN_ID=lf_avoidance bash "$hils/scripts/run_leader_follower_case.sh" avoidance
+python3 "$hils/analysis/compare_leader_follower.py" \
+  "$RESULT_ROOT/log/lf_baseline" "$RESULT_ROOT/log/lf_avoidance" "$RESULT_ROOT/comparison"
+```
+
+The comparison uses the first 60 simulated seconds after the last aircraft
+enters Formation. It interpolates the five synchronous Gazebo poses at 20 Hz
+and reports the minimum across all ten 3D pair distances, time below 10 m,
+and mean horizontal distance from the four moving slots. The final ten-second
+mean describes how closely the four followers regained their positions.
+`comparison.csv`, `history.csv` and the Matplotlib figure are saved alongside
+the individual flight summaries. Startup, membership, timing and sampling
+checks must pass before counting a pair.
+
+### Circular leader and cruise-to-join followers
+
+The leader-follower test runner defaults to `LEADER_FOLLOWER_SCENARIO=orbit`.
+The five vehicles take off from positions drawn uniformly inside the 250 m
+disk around (300 m north, 300 m east), subject to the existing 10 m spawn
+separation. Each vehicle completes its normal PX4 transition to fixed-wing.
+The leader follows a clockwise vector field around a 350 m circle at 20 m/s.
+The followers hold their preflight course for 8 s after their own formation-mode
+entry. They then track slots 50 or 100 m diagonally aft on either side.
+The velocity reference includes motion of the slots as the leader turns.
+The orbit run holds the cruise altitude captured at transition through both
+normal guidance and lateral avoidance. Avoidance may engage during either phase.
+
+In the orbit scenario, the simulator reads the level-flight minimum from the
+guidance profile into `FW_AIRSPD_MIN`. Each run has its own PX4 parameter and
+ULog directory. Both normal and avoidance publications use the higher of the
+commanded-turn floor and the floor for the latest valid ownship bank angle.
+The measured-bank contribution is capped at the configured maximum EAS.
+The airspeed CSV compares the five logged PX4 parameter values against the
+guidance log and records command and sensor margins versus measured bank.
+Offline attitude and the ROS odometry used for guidance are sampled independently.
+
+A coordinated release checks predicted normal trajectories, the local return
+while active peers continue maneuvering, and fresh affirmative votes from
+all other aircraft. Only votes evaluated strictly after this aircraft's current
+avoidance activation qualify. The selected post-return state must pass the
+existing nonnegative AD check. Loss of execution qualification is separately
+visible in the command handoff logs.
+
+The launcher chooses a new seed unless `GAZEBO_SEED` is set. The seed and
+initial positions are recorded under each run's `initial_layout/case.json`.
+For one matched pair, run from the ROS workspace with its environment loaded.
+
+```bash
+hils=src/testing_module/maneuver_selection_hils
+export LEADER_FOLLOWER_SCENARIO=orbit RESULT_ROOT="$PWD/orbit_results" GAZEBO_SEED=42701
+for mode in avoidance baseline; do
+    RUN_ID="orbit_${GAZEBO_SEED}_${mode}" bash "$hils/scripts/run_leader_follower_case.sh" "$mode"
+done
+python3 "$hils/analysis/evaluate_leader_follower_orbit.py" "$RESULT_ROOT" --seeds "$GAZEBO_SEED"
+```
+
+The evaluator uses the first 180 simulated seconds after all five enter formation
+mode, and synchronizes all model origins from a single Gazebo physics topic.
+Formation acquisition requires all four horizontal rear-slot errors to stay
+within 10 m for 10 consecutive seconds. Orbit acquisition uses the same
+duration and radial tolerance. Controller release flags, including shadow
+decisions in baseline mode, and published command transitions are reported
+separately. The trajectory figures cover the entire recorded common flight.

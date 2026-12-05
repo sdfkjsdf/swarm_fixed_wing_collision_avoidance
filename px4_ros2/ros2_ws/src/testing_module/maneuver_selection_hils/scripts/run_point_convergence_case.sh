@@ -87,13 +87,15 @@ fi
 if [[ "${TRAFFIC_PATTERN}" != "point_convergence" \
         && "${TRAFFIC_PATTERN}" != "opposite_edge_crossing" \
         && "${TRAFFIC_PATTERN}" != "formation" \
+        && "${TRAFFIC_PATTERN}" != "leader_follower_orbit" \
+        && "${TRAFFIC_PATTERN}" != "leader_follower" \
         && "${TRAFFIC_PATTERN}" != "formation_random" \
         && "${TRAFFIC_PATTERN}" != "formation_pentagon" ]]; then
-    echo "TRAFFIC_PATTERN must be point_convergence, opposite_edge_crossing, formation, formation_random, or formation_pentagon"
+    echo "TRAFFIC_PATTERN must be point_convergence, opposite_edge_crossing, formation, formation_random, formation_pentagon, leader_follower, or leader_follower_orbit"
     exit 2
 fi
-if [[ "${TRAFFIC_PATTERN}" != "formation_random" && -n "${FORMATION_PLAN:-}${FORMATION_CASE_ID:-}" ]]; then
-    echo "[run] ERROR: a frozen case requires FLOCKING_LAYOUT=random (formation_random)"
+if [[ "${TRAFFIC_PATTERN}" != "formation_random" && "${TRAFFIC_PATTERN}" != "leader_follower_orbit" && -n "${FORMATION_PLAN:-}${FORMATION_CASE_ID:-}" ]]; then
+    echo "[run] ERROR: a frozen case requires a random formation or leader-follower orbit"
     exit 2
 fi
 
@@ -156,6 +158,15 @@ if [[ "${TRAFFIC_PATTERN}" == "opposite_edge_crossing" ]]; then
     TARGET_NORTHS=(97.746 237.500 463.627 463.627 237.500)
     TARGET_EASTS=(300.000 107.645 181.118 418.882 492.355)
     COURSES=(3.141592654 -1.884955309 -0.628318340 0.628318340 1.884955309)
+elif [[ "${TRAFFIC_PATTERN}" == "leader_follower" || "${TRAFFIC_PATTERN}" == "leader_follower_orbit" ]]; then
+    SPAWN_CONFIG=${HILS_ROOT}/config/spawn_leader_follower.yaml
+    COORDINATE_CONFIG=${HILS_ROOT}/config/coordinate_leader_follower.yaml
+    GUIDANCE_CONFIG=${COLLISION_WS}/src/collision_avoidance/config/flocking_params.yaml
+    GUIDANCE_MODE=${TRAFFIC_PATTERN}
+    SHOW_ASSIGNED_TARGETS=false
+    TARGET_NORTHS=(0.0 0.0 0.0 0.0 0.0)
+    TARGET_EASTS=(0.0 0.0 0.0 0.0 0.0)
+    COURSES=(0.0 0.0 0.0 0.0 0.0)
 elif [[ "${TRAFFIC_PATTERN}" == "formation" ]]; then
     SPAWN_CONFIG=${FORMATION_HILS}/config/spawn_config.yaml
     COORDINATE_CONFIG=${COLLISION_WS}/src/collision_avoidance/config/ros_params.yaml
@@ -192,7 +203,13 @@ BAG_DIR=${RESULT_ROOT}/rosbag/${RUN_ID}
 LOG_DIR=${RESULT_ROOT}/log/${RUN_ID}
 mkdir -p "${LOG_DIR}" "$(dirname "${BAG_DIR}")"
 
-if [[ "${TRAFFIC_PATTERN}" == "formation_random" ]]; then
+if [[ "${TRAFFIC_PATTERN}" == "leader_follower_orbit" && -z "${FORMATION_PLAN:-}" ]]; then
+    FORMATION_PLAN=${LOG_DIR}/layout_plan.json
+    FORMATION_CASE_ID=${FORMATION_CASE_ID:-1}
+    python3 "${SCRIPT_DIR}/random_formation_layout.py" plan --seed "${GAZEBO_SEED:?}" \
+        --count 1 --output "${FORMATION_PLAN}" || exit 2
+fi
+if [[ "${TRAFFIC_PATTERN}" == "formation_random" || "${TRAFFIC_PATTERN}" == "leader_follower_orbit" ]]; then
     : "${FORMATION_PLAN:?Set FORMATION_PLAN to the frozen random layout JSON}"
     : "${FORMATION_CASE_ID:?Set FORMATION_CASE_ID to a 1-based case number}"
     if [[ -e "${BAG_DIR}" ]]; then
@@ -221,6 +238,7 @@ AGENT_PIDS=()
 GUIDANCE_PIDS=()
 SIM_PID=""
 BAG_PID=""
+TRUTH_PID=""
 CLEANED=0
 
 stop_bag() {
@@ -234,6 +252,10 @@ stop_bag() {
 cleanup() {
     [[ ${CLEANED} -eq 1 ]] && return
     CLEANED=1
+    if [[ -n "${TRUTH_PID}" ]]; then
+        kill -TERM "${TRUTH_PID}" 2>/dev/null || true
+        wait "${TRUTH_PID}" || true
+    fi
     stop_bag
     for pid in "${GUIDANCE_PIDS[@]}"; do
         kill -TERM "${pid}" 2>/dev/null || true
@@ -277,6 +299,33 @@ if [[ -e "${BAG_DIR}" ]]; then
     exit 2
 fi
 
+if [[ "${TRAFFIC_PATTERN}" == "leader_follower_orbit" ]]; then
+    # Share the guidance profile's level-flight EAS floor with these five local PX4 processes.
+    orbit_min_eas=$(python3 - "${GUIDANCE_CONFIG}" "${AMAC_POLICY_CONFIG}" <<'PYCFG'
+import math
+import os
+import sys
+import yaml
+
+params = {}
+for path in sys.argv[1:]:
+    with open(path) as stream:
+        params.update(yaml.safe_load(stream).get("/**", {}).get("ros__parameters", {}))
+minimum = float(params["airspeed_min"])
+if not (math.isfinite(minimum) and 0 < minimum <= float(params["airspeed_max"])):
+    raise ValueError(f"invalid orbit airspeed limits: {minimum}")
+requested = os.environ.get("PX4_PARAM_FW_AIRSPD_MIN")
+if requested is not None and float(requested) != minimum:
+    sys.exit(f"PX4_PARAM_FW_AIRSPD_MIN={requested} conflicts with the guidance minimum {minimum}")
+print(minimum)
+PYCFG
+    ) || exit 2
+    export PX4_SIM_INSTANCE_ROOT
+    PX4_SIM_INSTANCE_ROOT=$(realpath -m "${LOG_DIR}/px4_instances") || exit 2
+    export PX4_PARAM_FW_AIRSPD_MIN="${orbit_min_eas}"
+    echo "[run] orbit guidance and PX4 FW_AIRSPD_MIN=${orbit_min_eas} m/s"
+fi
+
 echo "[run] pattern=${TRAFFIC_PATTERN} mode=${MODE} search=${SEARCH_MODE} v4_enabled=${V4_SAFE_CONTROL_ENABLED} v4=${V4_MODE} v4_architecture=${V4_CONTROL_ARCHITECTURE} policy=${EXECUTION_POLICY} ad_threshold=0m communication_delay_margin=${AMAC_COMMUNICATION_DELAY_MARGIN_M}m interaction_graph=${AMAC_INTERACTION_GRAPH_ENABLED} AD_screen=${AMAC_INTERACTION_GRAPH_AD_SCREEN_M}m active_switch_config=${AMAC_POLICY_CONFIG} local_guidance=${LOCAL_GUIDANCE_IDS_CSV} remote_guidance=${REMOTE_GUIDANCE_ID:-none} run_id=${RUN_ID} duration=${RUN_DURATION_SECONDS}s"
 for vehicle in 0 1 2 3 4; do
     port=$((8888 + vehicle))
@@ -301,7 +350,7 @@ for attempt in $(seq 1 100); do
         topic_list=$(ROS_SUPER_CLIENT=TRUE ros2 topic list \
             --no-daemon --spin-time 1 2>/dev/null || true)
     else
-        topic_list=$(ros2 topic list 2>/dev/null || true)
+        topic_list=$(ros2 topic list --no-daemon --spin-time 1 2>/dev/null || true)
     fi
     ready_count=0
     for vehicle in 0 1 2 3 4; do
@@ -325,6 +374,11 @@ done
 if [[ ${READY} -ne 1 ]]; then
     echo "[run] ERROR: PX4 topics did not become ready"
     exit 1
+fi
+
+if [[ "${TRAFFIC_PATTERN}" == "leader_follower" || "${TRAFFIC_PATTERN}" == "leader_follower_orbit" ]]; then
+    python3 "${HILS_ROOT}/analysis/record_leader_follower_truth.py" "${LOG_DIR}/gazebo_truth.csv" &
+    TRUTH_PID=$!
 fi
 
 if [[ -n "${ROS_DISCOVERY_SERVER:-}" ]]; then

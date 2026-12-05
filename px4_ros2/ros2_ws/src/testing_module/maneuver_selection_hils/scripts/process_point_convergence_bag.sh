@@ -77,6 +77,11 @@ if [[ "${GENERATE_VIDEO}" == "true" ]]; then
     ANALYSIS_ARGS+=(--generate-video)
 fi
 
+if [[ "${SCENARIO_LABEL}" == "leader_follower_orbit" && -d "${LOG_DIR}/px4_instances" ]]; then
+    "${ANALYSIS_PYTHON}" "${HILS_ROOT}/analysis/check_orbit_airspeed.py" \
+        "${LOG_DIR}" "${RESULT_ROOT}/summary/${RUN_ID}/airspeed.csv" || exit 1
+fi
+
 exec "${ANALYSIS_PYTHON}" \
     "${HILS_ROOT}/analysis/analyze_point_convergence_bag.py" \
     "${ANALYSIS_ARGS[@]}"

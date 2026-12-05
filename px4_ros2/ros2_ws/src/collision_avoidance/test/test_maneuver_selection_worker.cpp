@@ -2434,7 +2434,7 @@ static void verifyCoordinatedNominalReturn(int peer_gate)
 
     bool first_ended = false;
     bool second_ended = false;
-    for (std::size_t step = 0; step < 5; ++step) {
+    for (std::size_t step = 0; step < 8; ++step) {
         const std::uint64_t timestamp_us =
             start + 300'000ULL + step * 50'000ULL;
         ASSERT_TRUE(first.pushNominalSetpoint(
@@ -2451,13 +2451,18 @@ static void verifyCoordinatedNominalReturn(int peer_gate)
         first_peer.local_selection_epoch += 200U;
         // Keep the nominal commands and trajectories valid while rejecting
         // only the independent peer release acknowledgement.
-        if (peer_gate != 0 && step <= 1) {
+        const std::size_t last_blocked_step = peer_gate >= 5 ? 3U : 1U;
+        if (peer_gate != 0 && step <= last_blocked_step) {
             for (auto * report : {&first_peer, &second_peer}) {
                 report->post_release_evaluated = peer_gate != 3;
                 report->post_release_safe = peer_gate != 1;
                 report->post_release_evaluation_timestamp_us = peer_gate == 2
                     ? timestamp_us - 2'000'000ULL
                     : (peer_gate == 4 ? timestamp_us + 50'000ULL : timestamp_us);
+                if (peer_gate == 5) report->post_release_evaluation_timestamp_us =
+                    commits[0].decision.activation_timestamp_us - 1;
+                if (peer_gate == 6) report->post_release_evaluation_timestamp_us =
+                    commits[0].decision.activation_timestamp_us;
             }
         }
         ASSERT_TRUE(first.pushRemoteDecision(1, second_peer));
@@ -2476,7 +2481,7 @@ static void verifyCoordinatedNominalReturn(int peer_gate)
                 0.0, 20.0, 0.0));
         ASSERT_TRUE(first_output.has_decision);
         ASSERT_TRUE(second_output.has_decision);
-        if (peer_gate != 0 && step == 1) {
+        if (peer_gate != 0 && step == last_blocked_step) {
             EXPECT_TRUE(first_output.decision.post_release_safe);
             EXPECT_TRUE(second_output.decision.post_release_safe);
             EXPECT_TRUE(first_output.decision.activation_requested);
@@ -2491,6 +2496,7 @@ static void verifyCoordinatedNominalReturn(int peer_gate)
             || second_output.decision.activation_just_ended;
         if (!first_output.decision.activation_requested
             && !second_output.decision.activation_requested) {
+            EXPECT_TRUE(peer_gate == 0 || step > last_blocked_step);
             break;
         }
     }
@@ -2513,7 +2519,7 @@ static void verifyCoordinatedNominalReturn(int peer_gate)
 
 TEST(ManeuverSelectionWorker, DeactivatesOnlyAfterCoordinatedNominalReturnIsSafe)
 {
-    for (int peer_gate = 0; peer_gate < 5; ++peer_gate) {
+    for (int peer_gate = 0; peer_gate < 7; ++peer_gate) {
         SCOPED_TRACE(peer_gate);
         verifyCoordinatedNominalReturn(peer_gate);
     }
@@ -4111,8 +4117,11 @@ TEST(ManeuverSelectionWorker, ComponentEpisodeSurvivesLocalCommitInEitherArrival
     }
 }
 
-static void verifyComponentProposalActivationRace(bool superior)
+enum class ComponentSwitchScenario { SuperiorMatch, InsufficientImprovement, PeerDisagreement };
+
+static void verifyComponentProposalActivationRace(ComponentSwitchScenario scenario)
 {
+    const bool superior = scenario != ComponentSwitchScenario::InsufficientImprovement;
     constexpr std::uint64_t start = 18'000'000;
     std::array<std::unique_ptr<cs::ManeuverSelectionWorker>, 2> workers;
     std::array<cs::ManeuverSelectionWorkerOutput, 2> outputs;
@@ -4174,6 +4183,31 @@ static void verifyComponentProposalActivationRace(bool superior)
     const auto active = pushGraphBeliefAndProcess(*workers[0],
         beliefSnapshot(start + 550'000, 38.0, -20.0, 20.0, 0.0));
     ASSERT_TRUE(active.decision.activation_requested);
+    if (scenario == ComponentSwitchScenario::PeerDisagreement) {
+        // No peer proposal has arrived yet; the old selection is executable.
+        ASSERT_LT(active.decision.local_selection_epoch, epoch);
+        ASSERT_EQ(active.decision.selected_candidate_ids, outputs[0].decision.selected_candidate_ids);
+        ASSERT_TRUE(active.decision.command_execution_requested);
+        // The peer still prefers the incumbent. It is a valid proposal for
+        // this epoch, delivered after the incumbent started executing.
+        matching.proposed_candidate_ids = active.decision.selected_candidate_ids;
+        ASSERT_NE(matching.proposed_candidate_ids, proposed);
+        ASSERT_TRUE(workers[0]->pushRemoteDecision(1, matching));
+        ASSERT_TRUE(workers[0]->processPendingForTest());
+        const auto retained = workers[0]->tryPopOutput();
+        ASSERT_TRUE(retained.has_value());
+        const auto & decision = retained->decision;
+        EXPECT_FALSE(decision.proposal_consensus_confirmed);
+        EXPECT_FALSE(decision.new_best_accepted);
+        EXPECT_TRUE(decision.previous_best_retained);
+        EXPECT_TRUE(decision.command_execution_requested);
+        EXPECT_EQ(decision.local_selection_epoch, active.decision.local_selection_epoch);
+        EXPECT_EQ(decision.selected_candidate_ids, active.decision.selected_candidate_ids);
+        EXPECT_EQ(decision.ownship_candidate_id, active.decision.ownship_candidate_id);
+        EXPECT_DOUBLE_EQ(
+            decision.ownship_input.a_lat_cmd, active.decision.ownship_input.a_lat_cmd);
+        return;
+    }
     ASSERT_TRUE(workers[0]->pushRemoteDecision(1, matching));
     ASSERT_TRUE(workers[0]->processPendingForTest());
     const auto committed = workers[0]->tryPopOutput();
@@ -4186,12 +4220,17 @@ static void verifyComponentProposalActivationRace(bool superior)
 
 TEST(ManeuverSelectionWorker, ComponentProposalSurvivesActivationBeforeAgreement)
 {
-    verifyComponentProposalActivationRace(true);
+    verifyComponentProposalActivationRace(ComponentSwitchScenario::SuperiorMatch);
+}
+
+TEST(ManeuverSelectionWorker, DifferentPeerProposalRetainsExecutingComponentManeuver)
+{
+    verifyComponentProposalActivationRace(ComponentSwitchScenario::PeerDisagreement);
 }
 
 TEST(ManeuverSelectionWorker, ComponentIncumbentPersistenceIsCheckedBeforeInactiveProposal)
 {
-    verifyComponentProposalActivationRace(false);
+    verifyComponentProposalActivationRace(ComponentSwitchScenario::InsufficientImprovement);
 }
 
 TEST(ManeuverSelectionWorker,

@@ -425,6 +425,7 @@ int main(int argc, char * argv[])
                 throw std::invalid_argument("invalid formation_lookup_policy");
             }
         }
+        formation->setPeerPredictorParams(params.predictor_params);
         maneuver_selection_runtime = std::make_shared<
             collision_avoidance::communication::DistributedManeuverSelectionRuntime>(
             *node,
@@ -435,7 +436,8 @@ int main(int argc, char * argv[])
                 const collision_avoidance::selection::ManeuverSelectionDecision &
                     decision) {
                 formation->setManeuverSelectionDecision(decision);
-            });
+            },
+            [formation](int peer, const auto & packet) { formation->observePeerIntent(peer, packet); });
         std::weak_ptr<
             collision_avoidance::communication::DistributedManeuverSelectionRuntime>
             weak_runtime = maneuver_selection_runtime;

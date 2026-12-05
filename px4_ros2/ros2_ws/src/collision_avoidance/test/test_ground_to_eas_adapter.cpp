@@ -123,3 +123,20 @@ TEST(GroundToEasAdapter, RejectsInvalidTurnMinimumInputs)
     EXPECT_TRUE(std::isnan(control::applyTurnMinimumEquivalentAirspeed(
         20.0F, 12.0F, 0.0F, 0.0F)));
 }
+
+TEST(GroundToEasAdapter, MeasuredBankMaintainsFloorUntilAircraftRollsOut)
+{
+    constexpr float pi = 3.14159265359F;
+    const float level = control::measuredBankMinimumEas({1.F,0.F,0.F,0.F},12.F,25.F);
+    EXPECT_FLOAT_EQ(level,12.F);
+    for (float roll : {-50.F,50.F}) {
+        const float half = roll*pi/360.F;
+        // 90 degree yaw leaves roll relative to level unchanged.
+        const float c = std::cos(half)/std::sqrt(2.F), s = std::sin(half)/std::sqrt(2.F);
+        const float banked = control::measuredBankMinimumEas({c,s,s,c},12.F,25.F);
+        EXPECT_NEAR(banked,12.F/std::sqrt(std::cos(2.F*half)),1.e-4F);
+    }
+    EXPECT_FLOAT_EQ(control::measuredBankMinimumEas({0.F,1.F,0.F,0.F},12.F,25.F),25.F);
+    EXPECT_TRUE(std::isnan(control::measuredBankMinimumEas({0.F,0.F,0.F,0.F},12.F,25.F)));
+    EXPECT_TRUE(std::isnan(control::measuredBankMinimumEas({NAN,0.F,0.F,0.F},12.F,25.F)));
+}

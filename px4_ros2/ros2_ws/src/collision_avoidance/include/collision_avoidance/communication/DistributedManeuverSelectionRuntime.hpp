@@ -23,12 +23,14 @@ public:
     using DecisionCallback =
         std::function<void(const selection::ManeuverSelectionDecision &)>;
 
+    using PeerIntentCallback = std::function<void(int, const estimation::TrajectoryIntentPacket &)>;
+
     DistributedManeuverSelectionRuntime(
         rclcpp::Node & node,
         int vehicle_id,
         int total_agent_count,
         const selection::ManeuverSelectionWorkerParams & worker_params,
-        DecisionCallback decision_callback);
+        DecisionCallback decision_callback, PeerIntentCallback peer_intent_callback = {});
     ~DistributedManeuverSelectionRuntime();
 
     DistributedManeuverSelectionRuntime(

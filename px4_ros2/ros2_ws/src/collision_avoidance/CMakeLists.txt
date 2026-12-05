@@ -367,9 +367,11 @@ ament_export_dependencies(rosidl_default_runtime)
 add_executable(vtol_guidance_node
     src/nodes/vtol_guidance_main.cpp
     src/modes/VtolPreflightMode.cpp
+    src/formation/PeerTrack.cpp
     src/modes/FormationMode.cpp
     src/modes/VtolGuidanceExecutor.cpp
     src/guidance/FlockingGuidance.cpp
+    src/guidance/LeaderFollowerGuidance.cpp
     src/guidance/PointConvergenceGuidance.cpp
 )
 target_include_directories(vtol_guidance_node PRIVATE include)
@@ -413,6 +415,9 @@ install(PROGRAMS
 
 if(BUILD_TESTING)
     find_package(ament_cmake_gtest REQUIRED)
+    ament_add_gtest(test_peer_track test/test_peer_track.cpp src/formation/PeerTrack.cpp)
+    target_link_libraries(test_peer_track trajectory_intent)
+
     ament_add_gtest(test_trajectory_predict
         test/test_trajectory_predict.cpp
     )
@@ -498,6 +503,11 @@ if(BUILD_TESTING)
         maneuver_selection_worker
     )
     target_include_directories(test_heuristic_candidate_selector PRIVATE include)
+
+    ament_add_gtest(test_leader_follower_guidance
+        test/test_leader_follower_guidance.cpp
+        src/guidance/LeaderFollowerGuidance.cpp)
+    target_include_directories(test_leader_follower_guidance PRIVATE include)
 
     ament_add_gtest(test_point_convergence_guidance
         test/test_point_convergence_guidance.cpp

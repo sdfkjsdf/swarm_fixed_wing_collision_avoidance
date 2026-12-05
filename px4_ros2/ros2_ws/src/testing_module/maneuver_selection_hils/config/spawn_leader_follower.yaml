@@ -1,0 +1,8 @@
+# Near followers start across from their assigned slots. All five initially head north.
+total_agent_num: 5
+spawn_positions:
+  px4_0: {x: 0.0, y: 0.0, z: 0.83}
+  px4_1: {x: -35.355, y: 35.355, z: 0.83}
+  px4_2: {x: 70.711, y: 70.711, z: 0.83}
+  px4_3: {x: 35.355, y: 35.355, z: 0.83}
+  px4_4: {x: -70.711, y: 70.711, z: 0.83}

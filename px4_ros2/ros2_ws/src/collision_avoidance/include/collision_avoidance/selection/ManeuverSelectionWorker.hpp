@@ -816,7 +816,7 @@ private:
         bool check_ownship_transition,
         NominalIntentSet & nominal);
     bool allPeersConfirmPostRelease(
-        std::uint64_t now_us) const noexcept;
+        std::uint64_t now_us, std::uint64_t activation_us) const noexcept;
     void applyFormationActivationGate(
         std::uint64_t now_us,
         ManeuverActivationSample & sample,
