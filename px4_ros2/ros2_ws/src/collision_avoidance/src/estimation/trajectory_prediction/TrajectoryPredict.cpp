@@ -14,7 +14,7 @@
      p_n_dot     = V_h * cos(psi)
      p_e_dot     = V_h * sin(psi)
      h_dot_pos   = h_dot                        (위치 h 의 미분 = 상태 h_dot)
-     V_dot       = (V_cmd     - V    ) / tau_V
+     V_dot       = (V_cmd - V) / tau_V - bank_drag_mps2 * bounded_tan_phi^2
      psi_dot     = g * tan(phi) / V_h           ★ 조정선회 (정형)
      h_ddot      = (h_dot_cmd - h_dot) / tau_hdot
      phi_dot     = (phi_cmd   - phi  ) / tau_phi   ★ roll loop 1차 지연
@@ -45,6 +45,7 @@
 
 #include <collision_avoidance/estimation/trajectory_prediction/TrajectoryPredict.hpp>
 
+#include <algorithm>
 #include <cmath>
 
 
@@ -182,8 +183,13 @@ PredictState TrajectoryPredict::evaluateODE(const PredictState & x,
     d.p_n   = V_h * cos_psi;                                  /* 변경 없음 */
     d.p_e   = V_h * sin_psi;                                  /* 변경 없음 */
     d.h     = x.h_dot;                                        /* 변경 없음 */
-    d.V     = (u.V_cmd     - x.V    ) / m_params.tau_V;       /* 변경 없음 */
-    d.psi   = k_g * std::tan(x.phi) / V_h;                    /* ★ PATCH: phi 기반 조정선회 */
+    // In a coordinated level turn, the excess induced drag scales with
+    // load factor squared minus one, i.e. tan(bank)^2. Bound the empirical
+    // term to the calibrated bank envelope when propagating off-nominal states.
+    const double tan_bank = std::tan(x.phi);
+    const double bank_load = std::min(std::abs(tan_bank), m_params.a_lat_max / k_g);
+    d.V = (u.V_cmd - x.V) / m_params.tau_V - m_params.bank_drag_mps2 * bank_load * bank_load;
+    d.psi   = k_g * tan_bank / V_h;                    /* ★ PATCH: phi 기반 조정선회 */
 
     /* ★ 종 채널 — Beard-McLain (9.19) PD 형태:
          d.h_dot = b_ḣ·(ḣ^c − ḣ) + b_h·(h^c − h)

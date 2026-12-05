@@ -55,7 +55,8 @@ int main(int argc, char * argv[])
     node->declare_parameter<double>("gravity", 9.80665);
     node->declare_parameter<double>("tc_tas", 5.0);
     node->declare_parameter<double>("tc_alt", 5.0);
-    node->declare_parameter<double>("tc_roll", 0.5);
+    node->declare_parameter<double>("tc_roll", 0.415);
+    node->declare_parameter<double>("bank_drag_mps2", 0.0);
     node->declare_parameter<double>("b_h", 0.02);
     node->declare_parameter<double>("uncertainty.q_pn", 0.25);
     node->declare_parameter<double>("uncertainty.q_pe", 0.25);
@@ -65,7 +66,7 @@ int main(int argc, char * argv[])
     node->declare_parameter<double>("uncertainty.q_hdot", 0.04);
     node->declare_parameter<double>("uncertainty.q_phi", 0.001);
     node->declare_parameter<double>("uncertainty.q_scale", 0.8);
-    node->declare_parameter<double>("uncertainty.estimator_output_delay_s", 0.13);
+    node->declare_parameter<double>("uncertainty.estimator_output_delay_s", 0.0);
 
     const int vehicle_id = node->get_parameter("vehicle_ID").as_int();
     const std::string topic_namespace =
@@ -85,6 +86,7 @@ int main(int argc, char * argv[])
     PredictParams predict_params;
     predict_params.tau_V = node->get_parameter("tc_tas").as_double();
     predict_params.tau_hdot = node->get_parameter("tc_alt").as_double();
+    predict_params.bank_drag_mps2 = node->get_parameter("bank_drag_mps2").as_double();
     predict_params.tau_phi = node->get_parameter("tc_roll").as_double();
     predict_params.phi_rate_max = node->get_parameter(
         "max_roll_rate_deg_per_s").as_double() * std::acos(-1.0) / 180.0;

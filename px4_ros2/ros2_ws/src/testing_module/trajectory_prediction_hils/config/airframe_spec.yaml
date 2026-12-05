@@ -32,7 +32,8 @@
     # ═══════════════════════════════════════════════════════════
     tc_tas:  5.0      # FW_T_TAS_TC : airspeed error TC [s] (PX4 default 5.0)
     tc_alt:  5.0      # FW_T_ALT_TC : altitude error TC [s] (PX4 default 5.0)
-    tc_roll: 0.5      # ★ 0.4 → 0.5 시험 (2026-05-13). PX4 default = 0.4 (1040 SITL live).
+    bank_drag_mps2: 0.38  # 20 m/s, still air
+    tc_roll: 0.415    # effective Standard VTOL response used by the production predictor
                       #   가설: effective τ_φ = FW_R_TC + inner rate PID lag (~0.05~0.1s) →
                       #   *실효 τ ≈ 0.45~0.5s*. 본 시험으로 R 시리즈 phi/psi 정확도 변화 확인.
 

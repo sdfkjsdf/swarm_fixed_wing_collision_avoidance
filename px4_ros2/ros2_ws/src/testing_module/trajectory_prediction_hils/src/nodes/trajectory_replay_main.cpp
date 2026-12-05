@@ -85,6 +85,7 @@ int main(int argc, char * argv[])
     node->declare_parameter<double>("tc_tas",                   4.0);   /* FW_T_TAS_TC */
     node->declare_parameter<double>("tc_alt",                   2.0);   /* FW_T_ALT_TC */
     node->declare_parameter<double>("tc_roll",                  0.5);   /* FW_R_TC     */
+    node->declare_parameter<double>("bank_drag_mps2", 0.0);
     node->declare_parameter<double>("b_h",                      0.0);   /* ★ 본 작업: altitude term P 게인.
                                                                             0 = 기존 1차 지연 동작 (default). */
     /* ★ beta_phi 파라미터 제거 (2026-05-13 최종) — 위 코드 변경 참조. */
@@ -169,6 +170,7 @@ int main(int argc, char * argv[])
     PredictParams pp;
     pp.tau_V       = node->get_parameter("tc_tas").as_double();
     pp.tau_hdot    = node->get_parameter("tc_alt").as_double();
+    pp.bank_drag_mps2 = node->get_parameter("bank_drag_mps2").as_double();
     pp.tau_phi     = node->get_parameter("tc_roll").as_double();   /* ★ PATCH: tau_a → tau_phi */
     pp.phi_rate_max = node->get_parameter(
         "max_roll_rate_deg_per_s").as_double() * std::acos(-1.0) / 180.0;

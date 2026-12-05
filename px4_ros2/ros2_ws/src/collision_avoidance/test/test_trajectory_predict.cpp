@@ -188,6 +188,21 @@ TEST(Accuracy, RollRateLimitLeavesSmallSignalResponseUnchanged)
 
 /* 3. 조정선회 원궤도 — 정상상태에서 R = V² / (g·tan(phi))  (5%)
    ★ PATCH: a_lat 직접 → g·tan(phi) 사용. 정상상태 phi = atan(a_lat_cmd/g). */
+TEST(Accuracy, CalibratedBankDragIsSymmetricAndVanishesInStraightFlight)
+{
+    PredictParams params;
+    params.bank_drag_mps2 = 0.38;
+    TrajectoryPredict predictor(params);
+    for (const double bank : {-0.6, 0.0, 0.6}) {
+        PredictState state{0, 0, 10, 20, 0, 0, bank, bank};
+        PredictInput input{20, 10, 0, 9.80665 * std::tan(bank)};
+        const auto next = predictor.stepRK4(state, input, 0.1);
+        const double loss = params.bank_drag_mps2 * std::pow(std::tan(bank), 2)
+            * params.tau_V * (1.0 - std::exp(-0.1 / params.tau_V));
+        EXPECT_NEAR(next.V, 20.0 - loss, 1.0e-8);
+    }
+}
+
 TEST(Accuracy, RollSetpointRampAndInnerLagAreDistinct)
 {
     auto params = defaultParams();

@@ -91,6 +91,8 @@ struct PredictParams {
 
     /* 수치 안전 (§2.5) — sqrt(V^2 - h_dot^2) 가 0 으로 가는 것 방지 */
     double V_h_min     = 1.0;     /* [m/s] 수평 속도 floor      */
+    // Effective turn-induced speed loss at the calibrated operating speed.
+    double bank_drag_mps2 = 0.0;
 };
 
 

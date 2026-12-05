@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 using collision_avoidance::estimation::EstimatorTrajectoryBelief;
@@ -48,7 +49,7 @@ bool BeliefConePublisher::publish(
     const collision_avoidance::estimation::PredictionInputTrajectory & inputs,
     double dt,
     PropagationSnapshot * snapshot,
-    std::uint64_t minimum_source_timestamp)
+    std::uint64_t trim_end_timestamp)
 {
     px4_msgs::msg::EstimatorTrajectoryBelief source;
     {
@@ -57,7 +58,7 @@ bool BeliefConePublisher::publish(
             return false;
         }
         source = m_latest_belief;
-        if (source.timestamp < minimum_source_timestamp) {
+        if (source.timestamp < trim_end_timestamp) {
             return false;
         }
         m_last_published_source_timestamp = source.timestamp;
@@ -110,8 +111,23 @@ bool BeliefConePublisher::publish(
     PredictStateCovariance covariance;
     TrajectoryCone cone;
     bool valid = m_uncertainty.initializeFromEstimatorBelief(belief, state, covariance);
+    double maneuver_delay_s = delay_s;
+    if (valid && trim_end_timestamp != 0) {
+        // The fixed-input test holds straight trim until the first applied
+        // maneuver command. Reconstruct the roll setpoint at the fusion time.
+        const double maneuver_age_s =
+            static_cast<double>(source.timestamp - trim_end_timestamp) * 1.0e-6;
+        maneuver_delay_s = std::min(delay_s, maneuver_age_s);
+        state.phi_setpoint = m_predictor->rollSetpointAfter(
+            0.0, inputs.front(), std::max(0.0, maneuver_age_s - delay_s));
+        auto trim = inputs.front();
+        trim.a_lat_cmd = 0.0;
+        trim.h_cmd = std::numeric_limits<double>::quiet_NaN();
+        valid = m_uncertainty.compensateFusionHorizonDelay(
+            *m_predictor, trim, delay_s - maneuver_delay_s, state, covariance);
+    }
     valid = valid && m_uncertainty.compensateFusionHorizonDelay(
-        *m_predictor, inputs.front(), delay_s, state, covariance);
+        *m_predictor, inputs.front(), maneuver_delay_s, state, covariance);
     valid = valid && m_uncertainty.propagate(
         *m_predictor, state, covariance, inputs, dt, cone);
 

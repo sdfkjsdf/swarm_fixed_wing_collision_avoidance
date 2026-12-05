@@ -61,7 +61,7 @@ int main()
     ce::TrajectoryPredict predictor(predictor_params);
     const auto maneuver_candidates = ce::makeLevelTurnCandidateTable(20.0, 100.0);
     ce::TrajectoryIntentSender sender(predictor, maneuver_candidates);
-    ce::TrajectoryIntentReceiver receiver(predictor, maneuver_candidates);
+    ce::TrajectoryIntentReceiver receiver(predictor);
 
     constexpr std::uint64_t snapshot_timestamp_us = 10'000'000ULL;
     const ce::PredictState aircraft_a{

@@ -24,4 +24,5 @@
     uncertainty.q_hdot: 0.04
     uncertainty.q_phi: 0.001
     uncertainty.q_scale: 0.8
-    uncertainty.estimator_output_delay_s: 0.13
+    # The simulated GPS sample delay is corrected by PX4 before EKF fusion.
+    uncertainty.estimator_output_delay_s: 0.0

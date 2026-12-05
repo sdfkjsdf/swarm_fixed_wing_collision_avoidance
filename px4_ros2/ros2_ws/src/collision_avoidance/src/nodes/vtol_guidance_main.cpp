@@ -66,6 +66,7 @@ int main(int argc, char * argv[])
     node->declare_parameter<double>("airspeed_cruise", 15.0);
     node->declare_parameter<double>(
         "roll_response_time_constant_s", 0.415);
+    node->declare_parameter<double>("bank_drag_mps2", 0.0);
     node->declare_parameter<double>("max_roll_rate_deg_per_s", 70.0);
     node->declare_parameter<double>("max_roll_setpoint_rate_deg_per_s", 90.0);
     node->declare_parameter<double>("max_yaw_rate_deg_per_s", 50.0);
@@ -170,6 +171,7 @@ int main(int argc, char * argv[])
             * std::acos(-1.0) / 180.0;
         params.predictor_params.a_lat_max =
             params.gravity_mps2 * std::tan(maximum_roll_radians);
+        params.predictor_params.bank_drag_mps2 = node->get_parameter("bank_drag_mps2").as_double();
         params.predictor_params.tau_phi = node->get_parameter(
             "roll_response_time_constant_s").as_double();
         params.predictor_params.phi_rate_max =

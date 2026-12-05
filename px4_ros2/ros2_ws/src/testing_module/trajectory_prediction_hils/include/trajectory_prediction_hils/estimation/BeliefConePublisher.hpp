@@ -33,7 +33,7 @@ public:
         const collision_avoidance::estimation::PredictionInputTrajectory & inputs,
         double dt,
         PropagationSnapshot * snapshot = nullptr,
-        std::uint64_t minimum_source_timestamp = 0);
+        std::uint64_t trim_end_timestamp = 0);
 
 private:
     rclcpp::Node & m_node;
