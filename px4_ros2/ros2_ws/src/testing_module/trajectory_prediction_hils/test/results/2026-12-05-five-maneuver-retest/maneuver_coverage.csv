@@ -1,0 +1,7 @@
+﻿angle_deg,trials,receiver_full_trials,receiver_full_forecasts,fixture_online_full_trials,fixture_online_full_forecasts,eligible_forecasts,recorded_forecasts,receiver_points_inside,receiver_points_evaluated,censored_clock,censored_command_or_tail
+-30,5,5,236,5,236,236,247,10856,10856,11,0
+-15,5,5,244,5,244,244,250,11224,11224,6,0
+0,5,5,248,5,248,248,248,11408,11408,0,0
+15,5,5,241,5,241,241,249,11086,11086,8,0
+30,5,5,244,5,244,244,249,11224,11224,5,0
+all,25,25,1213,25,1213,1213,1243,55798,55798,30,0
