@@ -16,6 +16,10 @@ constexpr float along_track_gain = 0.1F;
 constexpr float field_gain = 3.F;
 constexpr float heading_gain = 0.65F;
 constexpr float slot_gain = 0.20F;
+float slotComponent(int id)
+{
+    return (id % 2 == 1 ? slot_step_m : 2.F*slot_step_m) * std::cos(45.F*radians);
+}
 float turnAcceleration(float speed, float course, float desired, float turn_rate, float limit)
 {
     const float error = std::remainder(desired - course, 2.F * static_cast<float>(M_PI));
@@ -68,7 +72,8 @@ float LeaderFollowerGuidance::leaderCourseRate(double time, float course)
 }
 
 types::FwSetpoint LeaderFollowerGuidance::compute(const types::ControlSnapshot & snapshot,
-                                                   int vehicle_id, float height_reference)
+                                                   int vehicle_id, float height_reference,
+                                                   std::optional<OrbitPhase> phase)
 {
     types::FwSetpoint out;
     out.height_setpoint = height_reference;
@@ -79,6 +84,12 @@ types::FwSetpoint LeaderFollowerGuidance::compute(const types::ControlSnapshot &
     if (!std::isfinite(speed) || speed < 1.0F) return out;
     out.course = std::atan2(self.velocity[1], self.velocity[0]);
     const float turn_limit = gravity_ * std::tan(roll_limit_rad_);
+    if (phase && orbit_ && (*phase == OrbitPhase::Cruise || (vehicle_id > 0 && *phase < OrbitPhase::Join))) {
+        joining_ = false;
+        out.lateral_acceleration = turnAcceleration(speed, out.course, orbit_->initial_course_rad, 0.F, turn_limit);
+        out.is_fallback = false;
+        return out;
+    }
     if (orbit_ && vehicle_id == 0) {
         const float dn = self.position[0] - orbit_->north_m;
         const float de = self.position[1] - orbit_->east_m;
@@ -101,7 +112,7 @@ types::FwSetpoint LeaderFollowerGuidance::compute(const types::ControlSnapshot &
     if (orbit_ && vehicle_id > 0) {
         if (!std::isfinite(self.timestamp)) return out;
         if (!cruise_start_ || self.timestamp < *cruise_start_) cruise_start_ = self.timestamp;
-        joining_ = self.timestamp - *cruise_start_ >= orbit_->cruise_before_join_s;
+        joining_ = phase.has_value() || self.timestamp - *cruise_start_ >= orbit_->cruise_before_join_s;
         if (!joining_) {
             out.lateral_acceleration = turnAcceleration(speed, out.course, orbit_->initial_course_rad,
                                                         0.F, turn_limit);
@@ -130,8 +141,7 @@ types::FwSetpoint LeaderFollowerGuidance::compute(const types::ControlSnapshot &
     const float along = c*north + s*east;
     const float across = -s*north + c*east;
     const float side = vehicle_id <= 2 ? 1.0F : -1.0F;
-    const float distance = vehicle_id % 2 == 1 ? slot_step_m : 2.0F*slot_step_m;
-    const float slot_forward = distance * std::cos(45.0F*radians);
+    const float slot_forward = slotComponent(vehicle_id);
     if (orbit_) {
         // Differentiate the rear slot in the rotating leader track frame.
         const float rear = -slot_forward, right = side*slot_forward;
@@ -160,5 +170,59 @@ types::FwSetpoint LeaderFollowerGuidance::compute(const types::ControlSnapshot &
     out.airspeed = std::clamp(leader_speed + along_track_gain*dx, speed_min_, speed_max_);
     out.is_fallback = false;
     return out;
+}
+void ThreeLapMission::update(const types::ControlSnapshot & snapshot)
+{
+    if (snapshot.num_agents != 5 || phase_ == OrbitPhase::Hold) return;
+    const auto & leader = snapshot.agents[0];
+    const double now = leader.timestamp;
+    if (!std::isfinite(now) || (previous_time_ && now <= *previous_time_)) return;
+    const bool gap = previous_time_ && now - *previous_time_ > 1.0;
+    previous_time_ = now;
+    if (!start_) start_ = now;
+    if (phase_ == OrbitPhase::Cruise) {
+        if (now - *start_ < initial_cruise_s) return;
+        phase_ = OrbitPhase::AcquireOrbit;
+    }
+    const float vn = leader.velocity[0], ve = leader.velocity[1];
+    const float speed = std::hypot(vn,ve);
+    const float north = leader.position[0], east = leader.position[1];
+    if (phase_ == OrbitPhase::Join) {
+        bool all_in_slot = std::isfinite(speed) && speed > 1.F;
+        for (int id = 1; all_in_slot && id < snapshot.num_agents; ++id) {
+            const auto & peer = snapshot.agents[id];
+            const float rear = -slotComponent(id), right = (id <= 2 ? 1.F : -1.F)*slotComponent(id);
+            const float target_n = north + (rear*vn-right*ve)/speed;
+            const float target_e = east + (rear*ve+right*vn)/speed;
+            all_in_slot = peer.update_state && std::abs(now-peer.timestamp) <= .25
+                && std::hypot(peer.position[0]-target_n,peer.position[1]-target_e) <= 10.F;
+        }
+        if (gap || !all_in_slot) in_slot_since_.reset();
+        if (all_in_slot) {
+            if (!in_slot_since_) in_slot_since_ = now;
+            if (now - *in_slot_since_ >= 10.0) phase_ = OrbitPhase::Hold;
+        }
+        return;
+    }
+    const double dn = north - orbit_.north_m, de = east - orbit_.east_m;
+    const double radius = std::hypot(dn,de);
+    const double error = std::abs(radius - orbit_.radius_m);
+    if (gap || !std::isfinite(radius) || error > 20.0) {
+        previous_angle_.reset();
+        angle_swept_ = 0.0;
+        phase_ = OrbitPhase::AcquireOrbit;
+    }
+    if (phase_ == OrbitPhase::AcquireOrbit) {
+        // Require entry near the prescribed circle and a clockwise ground track.
+        if (!(error <= 10.0 && speed > 1.F && dn*ve-de*vn > .9*radius*speed)) return;
+        phase_ = OrbitPhase::CountLaps;
+    }
+    const double angle = std::atan2(de,dn);
+    if (previous_angle_) angle_swept_ += std::remainder(angle - *previous_angle_,2.0*M_PI);
+    previous_angle_ = angle;
+    if (angle_swept_ >= 2.0*M_PI) {
+        angle_swept_ -= 2.0*M_PI;
+        if (++completed_laps_ == required_laps) phase_ = OrbitPhase::Join;
+    }
 }
 } // namespace collision_avoidance::guidance

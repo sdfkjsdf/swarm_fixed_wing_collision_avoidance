@@ -284,7 +284,7 @@ checks must pass before counting a pair.
 
 ### Circular leader and cruise-to-join followers
 
-The leader-follower test runner defaults to `LEADER_FOLLOWER_SCENARIO=orbit`.
+Select `LEADER_FOLLOWER_SCENARIO=orbit` to run the eight-second cruise experiment.
 The five vehicles take off from positions drawn uniformly inside the 250 m
 disk around (300 m north, 300 m east), subject to the existing 10 m spawn
 separation. Each vehicle completes its normal PX4 transition to fixed-wing.
@@ -331,3 +331,47 @@ within 10 m for 10 consecutive seconds. Orbit acquisition uses the same
 duration and radial tolerance. Controller release flags, including shadow
 decisions in baseline mode, and published command transitions are reported
 separately. The trajectory figures cover the entire recorded common flight.
+
+### Three leader laps, rendezvous and formation hold
+
+The default leader-follower scenario is `three_lap`. A seed fixes the five
+departures and the preflight headings. The leader starts within 250 m of the
+orbit centre. Each follower starts 6.8–7.8 km away on an inbound course.
+The four departure sectors have a random rotation and randomized assignments.
+Their range allows a straight cruise toward the rendezvous area while the
+leader completes three circuits. The three-lap layout selects
+`px4_map_reference`. Each EKF supplies its own geodetic reference. Its
+estimated position is inverted from its local PX4 map and projected onto one
+common PX4 map (spherical azimuthal equidistant, radius 6,371,000 m).
+Gazebo model poses are reserved for independent scoring.
+
+After fixed-wing transition, the leader cruises straight for 15 s before
+enabling the 350 m clockwise orbit field. Its own measured ground position
+sets the release time. Counting starts within 10 m of the reference radius
+with a clockwise tangent component above 90% of horizontal speed.
+Signed bearing changes subtract reverse movement. A sample gap over 1 s
+or a radial error above 20 m discards the uncompleted fraction of a lap.
+The leader publishes its phase through a reliable, transient-local ROS topic.
+Followers continue cruising on their departure courses until the leader
+announces the third complete lap. Avoidance remains available throughout.
+
+The leader confirms formation hold after every follower remains within 10 m
+horizontally of its moving rear slot for 10 continuous seconds. The check
+uses synchronized peer tracks with odometry timestamps within 250 ms of the
+leader sample. All four followers continue tracking their slots during hold.
+The evaluator measures actual hold duration, turns, error and any excursion
+from simultaneous Gazebo model poses. The triangles in the plan view and
+leader-relative view use each model's recorded body heading at the marked
+instant. Distances for each departure are in the frozen layout and CSV.
+
+```bash
+hils=src/testing_module/maneuver_selection_hils
+export RESULT_ROOT="$PWD/three_lap_results"
+bash "$hils/scripts/run_leader_follower_case.sh" avoidance
+```
+
+One flight runs for 665 seconds after guidance registration by default.
+Set `GAZEBO_SEED` to repeat a layout. Each run saves the flight maps (PNG and
+SVG), timeline, event times and metrics under `evaluation/<run ID>/`.
+For analysis of a completed bag, supply the same mode and run ID to
+`process_point_convergence_bag.sh` with `SCENARIO_LABEL=leader_follower_three_lap`.

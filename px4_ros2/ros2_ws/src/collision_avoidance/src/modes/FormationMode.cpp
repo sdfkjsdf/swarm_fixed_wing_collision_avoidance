@@ -152,7 +152,8 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
     }
     const auto guidance_mode = _node.get_parameter("test_guidance_mode").as_string();
     m_point_convergence_test_mode = guidance_mode == "point_convergence";
-    if (guidance_mode == "leader_follower" || guidance_mode == "leader_follower_orbit") {
+    const bool three_lap = guidance_mode == "leader_follower_three_lap";
+    if (guidance_mode == "leader_follower" || guidance_mode == "leader_follower_orbit" || three_lap) {
         if (m_total_agent_num > 5) {
             throw std::invalid_argument("leader_follower supports leader 0 and up to four follower slots");
         }
@@ -160,7 +161,7 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
             declare_or_get("preflight_desired_ground_speed_mps", 15.0F),
             flocking_params.airspeed_min, flocking_params.airspeed_max,
             flocking_params.max_roll_deg, gravity_mps2);
-        if (guidance_mode == "leader_follower_orbit") {
+        if (guidance_mode == "leader_follower_orbit" || three_lap) {
             collision_avoidance::guidance::LeaderFollowerGuidance::Orbit orbit;
             orbit.north_m = declare_or_get("orbit_center_north_m", orbit.north_m);
             orbit.east_m = declare_or_get("orbit_center_east_m", orbit.east_m);
@@ -168,8 +169,30 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
             orbit.cruise_before_join_s = declare_or_get("orbit_cruise_before_join_s", orbit.cruise_before_join_s);
             orbit.initial_course_rad = declare_or_get("preflight_desired_course_rad", 0.F);
             m_leader_follower->setOrbit(orbit);
-            RCLCPP_INFO(_node.get_logger(), "[Formation] orbit N=%.3f E=%.3f R=%.3f cruise_s=%.3f",
-                        orbit.north_m, orbit.east_m, orbit.radius_m, orbit.cruise_before_join_s);
+            if (three_lap) {
+                if (m_total_agent_num != 5) throw std::invalid_argument("three-lap mission requires five aircraft");
+                const auto phase_qos = rclcpp::QoS(1).reliable().transient_local();
+                const char * topic = "/common/px4_0/three_lap_mission_phase";
+                if (m_vehicle_id == 0) {
+                    m_three_lap_leader_mt.emplace(orbit);
+                    m_orbit_phase_pub = _node.create_publisher<std_msgs::msg::UInt8>(topic, phase_qos);
+                    publishOrbitPhase(OrbitPhase::Cruise);
+                } else {
+                    m_orbit_phase_sub = _node.create_subscription<std_msgs::msg::UInt8>(
+                        topic, phase_qos, [this](std_msgs::msg::UInt8::ConstSharedPtr msg) {
+                            if (msg->data <= static_cast<unsigned>(OrbitPhase::Hold))
+                                m_orbit_phase_mt2rt.store(static_cast<OrbitPhase>(msg->data));
+                        });
+                }
+            }
+            if (three_lap) {
+                using Mission = collision_avoidance::guidance::ThreeLapMission;
+                RCLCPP_INFO(_node.get_logger(), "[Formation] orbit N=%.3f E=%.3f R=%.3f leader_cruise_s=%.3f join_laps=%u",
+                            orbit.north_m, orbit.east_m, orbit.radius_m, Mission::initial_cruise_s, Mission::required_laps);
+            } else {
+                RCLCPP_INFO(_node.get_logger(), "[Formation] orbit N=%.3f E=%.3f R=%.3f cruise_s=%.3f",
+                            orbit.north_m, orbit.east_m, orbit.radius_m, orbit.cruise_before_join_s);
+            }
         }
         RCLCPP_INFO(_node.get_logger(), "[Formation] %s vehicle=%d leader=0", guidance_mode.c_str(), m_vehicle_id);
     }
@@ -238,7 +261,8 @@ void FormationMode::queueFormationSnapshot()
     snapshot.num_agents = m_total_agent_num;
     snapshot.agents[m_vehicle_id] = m_state_for_control_mt[m_vehicle_id];
     for (int peer = 0; peer < m_total_agent_num; ++peer) {
-        if (peer == m_vehicle_id || (m_leader_follower && peer != 0)) continue;
+        const bool checking_slots = m_three_lap_leader_mt && m_three_lap_leader_mt->phase() == OrbitPhase::Join;
+        if (peer == m_vehicle_id || (m_leader_follower && peer != 0 && !checking_slots)) continue;
         collision_avoidance::estimation::PoseVel predicted;
         if (m_peer_tracks_mt[peer].at(m_self_sample_us, m_peer_predictor, predicted)
             == PeerTrack::Model::Unavailable) continue;
@@ -246,6 +270,15 @@ void FormationMode::queueFormationSnapshot()
         Eigen::Map<Eigen::Vector3f>(state.position.data()) = predicted.pos;
         Eigen::Map<Eigen::Vector3f>(state.velocity.data()) = predicted.vel;
         state.update_state = true;
+        state.timestamp = m_peer_tracks_mt[peer].odometryTime()*1.e-6;
+    }
+    if (m_orbit_mission_active_mt && m_three_lap_leader_mt) {
+        const auto old_phase = m_three_lap_leader_mt->phase();
+        const auto old_laps = m_three_lap_leader_mt->completedLaps();
+        m_three_lap_leader_mt->update(snapshot);
+        if (old_laps != m_three_lap_leader_mt->completedLaps())
+            RCLCPP_INFO(_node.get_logger(), "[Formation] mission lap=%u", m_three_lap_leader_mt->completedLaps());
+        if (old_phase != m_three_lap_leader_mt->phase()) publishOrbitPhase(m_three_lap_leader_mt->phase());
     }
     m_input_queue_mt2rt.try_push(snapshot);
     m_agent_updated_mt.fill(false);
@@ -260,6 +293,16 @@ void FormationMode::observePeerIntent(
     }
 }
 
+void FormationMode::publishOrbitPhase(OrbitPhase phase)
+{
+    m_orbit_phase_mt2rt.store(phase);
+    std_msgs::msg::UInt8 message;
+    message.data = static_cast<std::uint8_t>(phase);
+    m_orbit_phase_pub->publish(message);
+    const char * names[] = {"cruise", "acquire_orbit", "count_laps", "join", "hold"};
+    RCLCPP_INFO(_node.get_logger(), "[Formation] mission phase=%s", names[message.data]);
+}
+
 void FormationMode::onActivate()
 {
     RCLCPP_INFO(_node.get_logger(),
@@ -267,6 +310,11 @@ void FormationMode::onActivate()
         m_cruise_altitude_amsl, m_initial_course);
 
     /* main thread 는 V_desired 를 직접 건드리지 않음. rt_thread 에 재초기화 신호만 보냄. */
+    m_orbit_mission_active_mt = true;
+    if (m_three_lap_leader_mt) {
+        m_three_lap_leader_mt->reset();
+        publishOrbitPhase(OrbitPhase::Cruise);
+    }
     m_reinit_vdesired_mt2rt.store(true);
     m_orbit_override_published_mt = false;
     m_orbit_measured_bank_min_eas_mt = NAN;
@@ -285,6 +333,8 @@ void FormationMode::onActivate()
 
 void FormationMode::onDeactivate()
 {
+    m_orbit_mission_active_mt = false;
+    if (m_three_lap_leader_mt) publishOrbitPhase(OrbitPhase::Cruise);
     recordPublishedSetpoint(0.0F, 0.0F, false);
     RCLCPP_INFO(_node.get_logger(), "[Formation] 비활성화");
     if (m_maneuver_activation_gate_callback_mt) {
@@ -645,7 +695,9 @@ void FormationMode::rt_loop()
         collision_avoidance::types::FwSetpoint out;
         if (m_leader_follower) {
             const bool was_joining = m_leader_follower->joining();
-            out = m_leader_follower->compute(snapshot, self_idx, height_setpoint);
+            std::optional<OrbitPhase> mission_phase;
+            if (m_orbit_phase_pub || m_orbit_phase_sub) mission_phase = m_orbit_phase_mt2rt.load();
+            out = m_leader_follower->compute(snapshot, self_idx, height_setpoint, mission_phase);
             if (!was_joining && m_leader_follower->joining())
                 RCLCPP_INFO(_node.get_logger(), "[Formation] cruise complete, rear slot pursuit started");
         } else if (m_point_convergence_test_mode) {

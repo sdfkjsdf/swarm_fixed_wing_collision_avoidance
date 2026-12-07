@@ -61,3 +61,26 @@ def test_invalid_plan_not_launched(tmp_path):
     with pytest.raises(ValueError):
         layout.prepare(plan, 1, out)
     assert not out.exists()
+
+
+def test_three_lap_departures_are_reproducible_and_face_inbound(tmp_path):
+    import math
+
+    plan = layout.make_plan(77, 2, layout.INBOUND)
+    assert plan == layout.make_plan(77, 2, layout.INBOUND)
+    assert plan["cases"][0]["east_north_m"] != plan["cases"][1]["east_north_m"]
+    for case in plan["cases"]:
+        output = tmp_path / str(case["case_id"])
+        layout.prepare(plan, case["case_id"], output, layout.INBOUND)
+        config = yaml.safe_load((output / "coordinate.yaml").read_text())
+        assert (
+            config["coordinate_transformer_node"]["ros__parameters"]["transform_mode"]
+            == "px4_map_reference"
+        )
+        points = case["east_north_m"]
+        assert math.dist(points[0], layout.CENTER) <= layout.RADIUS
+        for (e, n), course in zip(points[1:], case["courses_rad"][1:]):
+            assert 6799.999 <= math.dist((e, n), layout.CENTER) <= 7800.001
+            assert course == pytest.approx(math.atan2(layout.CENTER[0] - e, layout.CENTER[1] - n))
+    with pytest.raises(ValueError):
+        layout.prepare(plan, 1, tmp_path / "wrong")

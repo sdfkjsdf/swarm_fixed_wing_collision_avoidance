@@ -32,8 +32,8 @@ def first_sustained(grid, fits):
     return None
 
 
-def analyze(run, mode, seconds):
-    time, positions, _ = load(run, mode == "baseline", "leader_follower_orbit")
+def analyze(run, mode, seconds, guidance="leader_follower_orbit"):
+    time, positions, _ = load(run, mode == "baseline", guidance)
     raw = np.genfromtxt(run / "gazebo_truth.csv", delimiter=",", names=True)
     # load() truncates the series at the first flight-mode exit.
     wall = raw["receive_wall_ns"][:len(time)]
@@ -45,7 +45,7 @@ def analyze(run, mode, seconds):
         raise ValueError(f"{run}: missing physics poses")
 
     logs = [(run/f"guidance_{i}.log").read_text(errors="replace") for i in range(5)]
-    configs = [re.search(r"\[Formation\] orbit N=([\d.+-]+) E=([\d.+-]+) R=([\d.]+) cruise_s=([\d.]+)", log)
+    configs = [re.search(r"\[Formation\] orbit N=([\d.+-]+) E=([\d.+-]+) R=([\d.]+) (?:leader_)?cruise_s=([\d.]+)", log)
                for log in logs]
     if any(m is None for m in configs) or len({m.groups() for m in configs}) != 1:
         raise ValueError(f"{run}: inconsistent orbit configuration")

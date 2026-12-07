@@ -84,17 +84,23 @@ if [[ "${V4_MODE}" == "cutover" && "${SEARCH_MODE}" == "exhaustive" ]]; then
     echo "V4 cutover is incompatible with the legacy exhaustive roll search"
     exit 2
 fi
+orbit_case=false
+layout_pattern=disk
+case "${TRAFFIC_PATTERN}" in
+    leader_follower_orbit) orbit_case=true ;;
+    leader_follower_three_lap) orbit_case=true; layout_pattern=three_lap_inbound ;;
+esac
 if [[ "${TRAFFIC_PATTERN}" != "point_convergence" \
         && "${TRAFFIC_PATTERN}" != "opposite_edge_crossing" \
         && "${TRAFFIC_PATTERN}" != "formation" \
-        && "${TRAFFIC_PATTERN}" != "leader_follower_orbit" \
+        && "${orbit_case}" != true \
         && "${TRAFFIC_PATTERN}" != "leader_follower" \
         && "${TRAFFIC_PATTERN}" != "formation_random" \
         && "${TRAFFIC_PATTERN}" != "formation_pentagon" ]]; then
-    echo "TRAFFIC_PATTERN must be point_convergence, opposite_edge_crossing, formation, formation_random, formation_pentagon, leader_follower, or leader_follower_orbit"
+    echo "TRAFFIC_PATTERN must be point_convergence, opposite_edge_crossing, formation, formation_random, formation_pentagon, leader_follower, leader_follower_orbit, or leader_follower_three_lap"
     exit 2
 fi
-if [[ "${TRAFFIC_PATTERN}" != "formation_random" && "${TRAFFIC_PATTERN}" != "leader_follower_orbit" && -n "${FORMATION_PLAN:-}${FORMATION_CASE_ID:-}" ]]; then
+if [[ "${TRAFFIC_PATTERN}" != "formation_random" && "${orbit_case}" != true && -n "${FORMATION_PLAN:-}${FORMATION_CASE_ID:-}" ]]; then
     echo "[run] ERROR: a frozen case requires a random formation or leader-follower orbit"
     exit 2
 fi
@@ -158,7 +164,7 @@ if [[ "${TRAFFIC_PATTERN}" == "opposite_edge_crossing" ]]; then
     TARGET_NORTHS=(97.746 237.500 463.627 463.627 237.500)
     TARGET_EASTS=(300.000 107.645 181.118 418.882 492.355)
     COURSES=(3.141592654 -1.884955309 -0.628318340 0.628318340 1.884955309)
-elif [[ "${TRAFFIC_PATTERN}" == "leader_follower" || "${TRAFFIC_PATTERN}" == "leader_follower_orbit" ]]; then
+elif [[ "${TRAFFIC_PATTERN}" == "leader_follower" || "${orbit_case}" == true ]]; then
     SPAWN_CONFIG=${HILS_ROOT}/config/spawn_leader_follower.yaml
     COORDINATE_CONFIG=${HILS_ROOT}/config/coordinate_leader_follower.yaml
     GUIDANCE_CONFIG=${COLLISION_WS}/src/collision_avoidance/config/flocking_params.yaml
@@ -203,13 +209,13 @@ BAG_DIR=${RESULT_ROOT}/rosbag/${RUN_ID}
 LOG_DIR=${RESULT_ROOT}/log/${RUN_ID}
 mkdir -p "${LOG_DIR}" "$(dirname "${BAG_DIR}")"
 
-if [[ "${TRAFFIC_PATTERN}" == "leader_follower_orbit" && -z "${FORMATION_PLAN:-}" ]]; then
+if [[ "${orbit_case}" == true && -z "${FORMATION_PLAN:-}" ]]; then
     FORMATION_PLAN=${LOG_DIR}/layout_plan.json
     FORMATION_CASE_ID=${FORMATION_CASE_ID:-1}
     python3 "${SCRIPT_DIR}/random_formation_layout.py" plan --seed "${GAZEBO_SEED:?}" \
-        --count 1 --output "${FORMATION_PLAN}" || exit 2
+        --count 1 --pattern "${layout_pattern}" --output "${FORMATION_PLAN}" || exit 2
 fi
-if [[ "${TRAFFIC_PATTERN}" == "formation_random" || "${TRAFFIC_PATTERN}" == "leader_follower_orbit" ]]; then
+if [[ "${TRAFFIC_PATTERN}" == "formation_random" || "${orbit_case}" == true ]]; then
     : "${FORMATION_PLAN:?Set FORMATION_PLAN to the frozen random layout JSON}"
     : "${FORMATION_CASE_ID:?Set FORMATION_CASE_ID to a 1-based case number}"
     if [[ -e "${BAG_DIR}" ]]; then
@@ -217,8 +223,12 @@ if [[ "${TRAFFIC_PATTERN}" == "formation_random" || "${TRAFFIC_PATTERN}" == "lea
         exit 2
     fi
     python3 "${SCRIPT_DIR}/random_formation_layout.py" prepare \
-        --plan "${FORMATION_PLAN}" --case "${FORMATION_CASE_ID}" \
+        --plan "${FORMATION_PLAN}" --case "${FORMATION_CASE_ID}" --pattern "${layout_pattern}" \
         --output "${LOG_DIR}/initial_layout" || exit 2
+    if [[ "${layout_pattern}" == three_lap_inbound ]]; then
+        course_list=$(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))["courses_rad"])' "${LOG_DIR}/initial_layout/case.json") || exit 2
+        read -r -a COURSES <<< "$course_list"
+    fi
     SPAWN_CONFIG=${LOG_DIR}/initial_layout/spawn.yaml
     COORDINATE_CONFIG=${LOG_DIR}/initial_layout/coordinate.yaml
 fi
@@ -299,7 +309,7 @@ if [[ -e "${BAG_DIR}" ]]; then
     exit 2
 fi
 
-if [[ "${TRAFFIC_PATTERN}" == "leader_follower_orbit" ]]; then
+if [[ "${orbit_case}" == true ]]; then
     # Share the guidance profile's level-flight EAS floor with these five local PX4 processes.
     orbit_min_eas=$(python3 - "${GUIDANCE_CONFIG}" "${AMAC_POLICY_CONFIG}" <<'PYCFG'
 import math
@@ -376,8 +386,10 @@ if [[ ${READY} -ne 1 ]]; then
     exit 1
 fi
 
-if [[ "${TRAFFIC_PATTERN}" == "leader_follower" || "${TRAFFIC_PATTERN}" == "leader_follower_orbit" ]]; then
-    python3 "${HILS_ROOT}/analysis/record_leader_follower_truth.py" "${LOG_DIR}/gazebo_truth.csv" &
+if [[ "${TRAFFIC_PATTERN}" == "leader_follower" || "${orbit_case}" == true ]]; then
+    truth_options=()
+    if [[ "${TRAFFIC_PATTERN}" == leader_follower_three_lap ]]; then truth_options+=(--headings); fi
+    python3 "${HILS_ROOT}/analysis/record_leader_follower_truth.py" "${LOG_DIR}/gazebo_truth.csv" "${truth_options[@]}" &
     TRUTH_PID=$!
 fi
 

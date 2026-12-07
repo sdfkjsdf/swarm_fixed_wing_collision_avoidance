@@ -143,3 +143,77 @@ TEST(LeaderFollower, TracksVelocityOfRearSlotsAroundCircularTurn)
         EXPECT_NEAR(out.lateral_acceleration,slot_speed*rate,1.e-3F);
     }
 }
+
+TEST(LeaderFollower, FollowersWaitForLeaderPermissionAndKeepSameSlotsInHold)
+{
+    using collision_avoidance::guidance::OrbitPhase;
+    LeaderFollowerGuidance g(20.F,12.F,25.F,50.F,9.80665F);
+    g.setOrbit({});
+    auto snap = onStation(0.F);
+    snap.agents[1].position[0] = -300.F;
+    for (auto phase : {OrbitPhase::Cruise,OrbitPhase::AcquireOrbit,OrbitPhase::CountLaps}) {
+        snap.agents[1].timestamp += 400.;
+        const auto cruise = g.compute(snap,1,-80.F,phase);
+        EXPECT_FALSE(g.joining());
+        EXPECT_FLOAT_EQ(cruise.airspeed,20.F);
+        EXPECT_FLOAT_EQ(cruise.lateral_acceleration,0.F);
+    }
+    const auto join = g.compute(snap,1,-80.F,OrbitPhase::Join);
+    ASSERT_TRUE(g.joining());
+    const auto hold = g.compute(snap,1,-80.F,OrbitPhase::Hold);
+    EXPECT_FLOAT_EQ(join.airspeed,25.F);
+    EXPECT_FLOAT_EQ(join.airspeed,hold.airspeed);
+    EXPECT_FLOAT_EQ(join.lateral_acceleration,hold.lateral_acceleration);
+}
+
+TEST(LeaderFollower, ThreeMeasuredClockwiseLapsThenAllFourSlotsForTenSeconds)
+{
+    using collision_avoidance::guidance::OrbitPhase;
+    collision_avoidance::guidance::ThreeLapMission mission({});
+    auto snap = onStation(0.F);
+    auto & own = snap.agents[0];
+    double t=0.;
+    auto step = [&](int degree,float radius=350.F) {
+        const double angle = degree*M_PI/180.;
+        own.position = {300.F+radius*static_cast<float>(std::cos(angle)),
+                        300.F+radius*static_cast<float>(std::sin(angle)),-80.F};
+        own.velocity = {-20.F*static_cast<float>(std::sin(angle)),20.F*static_cast<float>(std::cos(angle)),0.F};
+        own.timestamp = t;
+        mission.update(snap);
+        t+=0.25;
+    };
+    for (int i=0;i<60;++i) step(0);
+    EXPECT_EQ(mission.phase(),OrbitPhase::Cruise);
+    step(0,280.F);
+    EXPECT_EQ(mission.phase(),OrbitPhase::AcquireOrbit);
+    for (int i=0;i<=200;++i) step(i);
+    step(201,390.F); // Incomplete off-orbit arcs do not count.
+    for (int i=0;i<=300;++i) step(i);
+    t+=3.; // An unobserved arc cannot complete a lap.
+    for (int i=0;i<=100;++i) step(i);
+    for (int i=99;i>=0;--i) step(i); // Subtract the retraced arc.
+    EXPECT_EQ(mission.completedLaps(),0U);
+    for (int i=1;i<=1079;++i) step(i);
+    EXPECT_EQ(mission.completedLaps(),2U);
+    EXPECT_EQ(mission.phase(),OrbitPhase::CountLaps);
+    step(1080); step(1081);
+    ASSERT_EQ(mission.phase(),OrbitPhase::Join);
+    EXPECT_EQ(mission.completedLaps(),3U);
+    snap=onStation(0.F);
+    for (int id=1;id<5;++id) snap.agents[id].position[0]*=-1.F;
+    auto station = [&](bool stale) {
+        for (auto & state : snap.agents) state.timestamp=t;
+        if (stale) snap.agents[4].timestamp-=1.;
+        mission.update(snap);
+        t+=.25;
+    };
+    for (int i=0;i<39;++i) station(false);
+    station(true);
+    for (int i=0;i<40;++i) station(false);
+    EXPECT_EQ(mission.phase(),OrbitPhase::Join);
+    station(false);
+    EXPECT_EQ(mission.phase(),OrbitPhase::Hold);
+    mission.reset();
+    EXPECT_EQ(mission.phase(),OrbitPhase::Cruise);
+    EXPECT_EQ(mission.completedLaps(),0U);
+}

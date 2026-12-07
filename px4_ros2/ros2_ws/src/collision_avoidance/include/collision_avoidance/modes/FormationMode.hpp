@@ -35,6 +35,7 @@
    ═══════════════════════════════════════════════════════════════ */
 
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/u_int8.hpp>
 #include <collision_avoidance/formation/PeerTrack.hpp>
 #include <array>
 #include <atomic>
@@ -159,6 +160,13 @@ private:
     std::uint64_t m_self_sample_us{}, m_first_self_sample_us{};
     collision_avoidance::types::AgentUpdateFlags m_agent_updated_mt{};
     void queueFormationSnapshot();
+    using OrbitPhase = collision_avoidance::guidance::OrbitPhase;
+    void publishOrbitPhase(OrbitPhase phase);
+    std::optional<collision_avoidance::guidance::ThreeLapMission> m_three_lap_leader_mt;
+    rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr m_orbit_phase_pub;
+    rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr m_orbit_phase_sub;
+    std::atomic<OrbitPhase> m_orbit_phase_mt2rt{OrbitPhase::Cruise};
+    bool m_orbit_mission_active_mt{false};
 
     /* ── mt → rt: swarm snapshot 채널 ── */
     collision_avoidance::types::ControlInputQueue m_input_queue_mt2rt{};

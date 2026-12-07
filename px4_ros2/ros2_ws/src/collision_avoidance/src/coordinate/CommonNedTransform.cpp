@@ -1,5 +1,6 @@
 #include <collision_avoidance/coordinate/CommonNedTransform.hpp>
 
+#include <algorithm>
 #include <cmath>
 
 namespace collision_avoidance::coordinate
@@ -71,6 +72,46 @@ bool CommonNedTransform::translationFrom(
     return std::isfinite(translation_ned[0])
         && std::isfinite(translation_ned[1])
         && std::isfinite(translation_ned[2]);
+}
+
+// PX4 EKF local positions use a spherical azimuthal equidistant map.
+bool CommonNedTransform::px4MapTranslationAt(
+    const GeodeticReference & local_reference, double north_m, double east_m,
+    std::array<double, 3> & translation_ned) const
+{
+    constexpr double earth_radius_m = 6371000.0;  // PX4 CONSTANTS_RADIUS_OF_EARTH
+    const double distance_m = std::hypot(north_m, east_m);
+    if (!m_valid || !validReference(local_reference) || !std::isfinite(distance_m)
+        || distance_m >= kPi * earth_radius_m) {
+        return false;
+    }
+
+    // Invert the aircraft's own map at this sample, not just at its origin.
+    const double local_lat = local_reference.latitude_deg * kDegreesToRadians;
+    const double local_lon = local_reference.longitude_deg * kDegreesToRadians;
+    const double arc = distance_m / earth_radius_m;
+    const double sinc = distance_m > 0.0 ? std::sin(arc) / distance_m : 1.0 / earth_radius_m;
+    const double sin_lat = std::clamp(std::cos(arc) * std::sin(local_lat)
+        + north_m * sinc * std::cos(local_lat), -1.0, 1.0);
+    const double cos_lat = std::sqrt(std::max(0.0, 1.0 - sin_lat * sin_lat));
+    const double lon = local_lon + std::atan2(east_m * sinc,
+        std::cos(local_lat) * std::cos(arc) - north_m * sinc * std::sin(local_lat));
+
+    // Project that geographical point onto the common PX4 map.
+    const double delta_lon = lon - m_common_reference.longitude_deg * kDegreesToRadians;
+    const double sin_origin = std::sin(m_common_reference.latitude_deg * kDegreesToRadians);
+    const double north = m_cos_latitude * sin_lat - sin_origin * cos_lat * std::cos(delta_lon);
+    const double east = cos_lat * std::sin(delta_lon);
+    const double radial = sin_origin * sin_lat + m_cos_latitude * cos_lat * std::cos(delta_lon);
+    const double transverse = std::hypot(north, east);
+    if (transverse < 1.e-12 && radial < 0.0) {
+        return false;  // The common map has no unique direction at its antipode.
+    }
+    const double scale = transverse > 1.e-12
+        ? earth_radius_m * std::atan2(transverse, radial) / transverse : earth_radius_m;
+    translation_ned = {scale * north - north_m, scale * east - east_m,
+                       m_common_reference.altitude_m - local_reference.altitude_m};
+    return true;
 }
 
 }  // namespace collision_avoidance::coordinate
