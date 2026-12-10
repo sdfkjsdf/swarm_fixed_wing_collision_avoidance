@@ -1415,6 +1415,26 @@ TEST(ManeuverSelectionWorker, ImplementsTwentyAndFourHertzCadenceWithoutSleeps)
     }
 }
 
+TEST(ManeuverSelectionWorker, LockstepUsesSensorTimeEvenWhenHostRunsAhead)
+{
+    auto p = params();
+    p.exhaustive_test_mode = true;
+    p.sitl_lockstep = true;
+    cs::ManeuverSelectionWorker worker(p);
+    constexpr std::uint64_t start = 1'000'000;
+    ASSERT_TRUE(worker.pushPublishedSetpoint(publishedInput(start, 3.0)));
+    const auto first = pushBeliefAndProcess(worker, beliefSnapshot(start, 0, 0, 20, 0));
+    EXPECT_EQ(first.selection_epoch, 4U);
+    EXPECT_FALSE(worker.processPendingForTest(280'000));
+    EXPECT_FALSE(worker.tryPopOutput());
+    const auto next = pushBeliefAndProcess(worker, beliefSnapshot(start + 50'000, 1, 0, 20, 0));
+    EXPECT_EQ(next.selection_epoch, first.selection_epoch);
+    ASSERT_EQ(next.intent_packet_count, 7U);
+    for (const auto & packet : next.intent_packets) {
+        EXPECT_EQ(packet.source_timestamp_us, start + 50'000);
+    }
+}
+
 TEST(ManeuverSelectionWorker, TimerRefreshesSevenCandidatesWithoutAnotherBelief)
 {
     auto p = params();
@@ -2831,8 +2851,11 @@ TEST(ManeuverSelectionWorker, RecoveryCommitUsesLocalElapsedTimeAndRejectsFuture
     }
 }
 
+enum class RecoveryGap { None, FutureTarget, MissingTarget, MissingPeer, StaleReport, UnsafeHold };
+
 static void exerciseRecovery(cs::RecoveryMode mode, bool delayed = false,
-                             bool compensate = false, bool retry = false)
+                             bool compensate = false, bool retry = false,
+                             RecoveryGap gap = RecoveryGap::None)
 {
     auto p0 = params(0);
     auto p1 = params(1);
@@ -2875,27 +2898,52 @@ static void exerciseRecovery(cs::RecoveryMode mode, bool delayed = false,
     const int extra = delayed ? 3 : 0;
     // The retry fixture keeps nominal guidance unsafe for two more
     // frames. The first passing check after an abort cannot re-enter.
-    const int handoff = retry ? 4 : 2;
+    const int handoff = retry || gap == RecoveryGap::MissingTarget ? 4 : 2;
+    float first_recovery = 0.F;
     for (int step = -extra; step <= handoff; ++step) {
         SCOPED_TRACE(step);
         const auto stamp = start + 300'000 + (step + extra) * 50'000;
         ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(stamp)));
+        const bool unsafe = gap == RecoveryGap::UnsafeHold && step == 1;
         other = pushBeliefAndProcess(*peer, beliefSnapshot(stamp,
-            step == handoff ? 500 : turn.back().p_n - 80., turn.back().p_e, 20, 0));
+            unsafe ? 1. : step == handoff ? 500. : turn.back().p_n - 80.,
+            unsafe ? 0. : turn.back().p_e, 20, 0));
         for (std::size_t k = 0; k < other.intent_packet_count; ++k)
             ASSERT_TRUE(local->pushRemoteIntent(1, other.intent_packets[k]));
         auto report = peerDecision(commits[1].decision);
         report.activation_requested = report.command_execution_requested = false;
         report.nominal_setpoint_timestamp_us = stamp;
-        report.recovery_timestamp_us = step == 1 ? stamp - 100'001 : stamp;
+        const bool stale = step == 1 && (gap == RecoveryGap::None || gap == RecoveryGap::StaleReport);
+        report.recovery_timestamp_us = stale ? stamp - 100'001 : stamp;
+        if (step == 1 && gap == RecoveryGap::MissingPeer) report.nominal_setpoint_available = false;
         ASSERT_TRUE(local->pushRemoteDecision(1, report));
-        ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(stamp, 20,
-            candidates.find(0)->a_lat_cmd)));
+        auto target = nominalSnapshot(stamp, 20, candidates.find(0)->a_lat_cmd);
+        if (step > 0 && step < handoff && gap != RecoveryGap::None) {
+            if (gap == RecoveryGap::FutureTarget) target.timestamp_us += 1'275;
+            else target.valid = false;
+        }
+        ASSERT_TRUE(local->pushNominalSetpoint(target));
         auto state = beliefSnapshot(stamp, delayed ? -3.04F : 0.F, 0, 20, 0);
         if (delayed) state.timestamp_sample_us -= 152'000;
         own = pushBeliefAndProcess(*local, state);
         ASSERT_TRUE(own.has_decision);
         const auto & decision = own.decision;
+        if (step == 0) first_recovery = decision.ownship_input.a_lat_cmd;
+        if (step > 0 && step < handoff && gap != RecoveryGap::None) {
+            const bool hold = (gap == RecoveryGap::FutureTarget || gap == RecoveryGap::MissingTarget)
+                && step <= 2;
+            EXPECT_TRUE(decision.command_execution_requested);
+            EXPECT_FALSE(decision.post_release_evaluated);
+            EXPECT_FALSE(decision.post_release_safe);
+            EXPECT_EQ(decision.recovery_active, hold);
+            EXPECT_FLOAT_EQ(decision.ownship_input.a_lat_cmd, hold ? first_recovery : emergency.a_lat_cmd);
+            EXPECT_STREQ(own.recovery_trace.event, hold ? "hold" : "fallback");
+            if (hold) EXPECT_STREQ(own.recovery_trace.reason, "return_unavailable");
+            if (gap == RecoveryGap::StaleReport) EXPECT_STREQ(own.recovery_trace.reason, "stale_report");
+            if (gap == RecoveryGap::MissingTarget && step == 3)
+                EXPECT_STREQ(own.recovery_trace.reason, "hold_unavailable");
+            continue;
+        }
         const bool clear = step >= 0 && (!delayed || compensate);
         EXPECT_EQ(decision.cpa_clear, clear);
         EXPECT_EQ(decision.post_release_safe, step == handoff);
@@ -2911,16 +2959,26 @@ static void exerciseRecovery(cs::RecoveryMode mode, bool delayed = false,
     }
 }
 
+TEST(ManeuverSelectionWorker, MissingReturnTargetOnlyPermitsFreshlyCertifiedBoundedHold)
+{
+    for (const auto gap : {RecoveryGap::FutureTarget, RecoveryGap::MissingTarget,
+                           RecoveryGap::MissingPeer, RecoveryGap::StaleReport, RecoveryGap::UnsafeHold}) {
+        SCOPED_TRACE(static_cast<int>(gap));
+        exerciseRecovery(cs::RecoveryMode::NominalStep, false, false, false, gap);
+    }
+}
+
 TEST(ManeuverSelectionWorker, RetryWaitsForASecondCertifiedRecoveryCommand)
 {
     exerciseRecovery(cs::RecoveryMode::RollDamping, false, false, true);
     exerciseRecovery(cs::RecoveryMode::NearestAlignment, false, false, true);
+    exerciseRecovery(cs::RecoveryMode::NominalStep, false, false, true);
 }
 
 TEST(ManeuverSelectionWorker, RecoveryRequiresFreshPeerAndRetainsEmergencyFallback)
 {
     for (auto mode : {cs::RecoveryMode::Disabled, cs::RecoveryMode::RollDamping,
-                      cs::RecoveryMode::NearestAlignment}) {
+                      cs::RecoveryMode::NearestAlignment, cs::RecoveryMode::NominalStep}) {
         SCOPED_TRACE(static_cast<int>(mode));
         exerciseRecovery(mode);
         exerciseRecovery(mode, true);

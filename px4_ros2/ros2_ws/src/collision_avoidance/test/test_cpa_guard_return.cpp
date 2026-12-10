@@ -147,6 +147,99 @@ TEST(RecoveryReentry, FailedChecksAndObservationGapsRestartConfirmation)
     EXPECT_TRUE(gate.allow(410'000, period, 390'000));
 }
 
+TEST(RecoveryGuidance, NominalStepMovesTowardGuidanceAndObeysBankAndSlewLimits)
+{
+    using Input = estimation::PredictInput;
+    RecoveryGuidance control{};
+    estimation::PredictParams limits{};
+    const Input latch{20.F, 100.F, 1.F, 0.F};
+    Input out{};
+    constexpr double g = 9.81;
+    const auto accept = [](const Input &) { return true; };
+    const auto deg = [](float a) { return std::atan2(double(a), 9.81) * 180. / std::acos(-1.); };
+    ASSERT_TRUE(control.stepTowardNominal(latch, 10.F, 100'000, 50'000, limits, g, accept, out));
+    EXPECT_NEAR(deg(out.a_lat_cmd), 3., 1.e-5);
+    EXPECT_EQ(out.V_cmd, latch.V_cmd);
+    EXPECT_EQ(out.h_cmd, latch.h_cmd);
+    EXPECT_EQ(out.h_dot_cmd, latch.h_dot_cmd);
+    control = {100'000, 0.F, out};
+    ASSERT_TRUE(control.stepTowardNominal(latch, -5.F, 110'000, 50'000, limits, g, accept, out));
+    EXPECT_NEAR(deg(out.a_lat_cmd), 2.4, 1.e-5);
+    // A delayed tick gets at most one step. A small target is reached without overshoot.
+    ASSERT_TRUE(control.stepTowardNominal(latch, 10.F, 199'999, 50'000, limits, g, accept, out));
+    EXPECT_NEAR(deg(out.a_lat_cmd), 6., 1.e-5);
+    ASSERT_TRUE(control.stepTowardNominal(latch, .2F, 150'000, 50'000, limits, g, accept, out));
+    EXPECT_FLOAT_EQ(out.a_lat_cmd, .2F);
+    control.input.a_lat_cmd = 4.4F;
+    ASSERT_TRUE(control.stepTowardNominal(latch, 9.F, 150'000, 50'000, limits, g, accept, out));
+    EXPECT_NEAR(deg(out.a_lat_cmd), 25., 1.e-5);
+}
+
+TEST(RecoveryGuidance, StartsAtTheActuatorLimitWhenTurnTableRoundsUp)
+{
+    using Input = estimation::PredictInput;
+    const estimation::PredictParams limits{};
+    const Input latch{20, 100, 0, std::nextafter(limits.a_lat_max, 100.F)};
+    const RecoveryGuidance control{};
+    Input out{};
+    ASSERT_TRUE(control.stepTowardNominal(latch, -latch.a_lat_cmd, 100'000, 50'000,
+        limits, 9.80665, [](const Input &) { return true; }, out));
+    EXPECT_LT(out.a_lat_cmd, limits.a_lat_max);
+    EXPECT_NEAR(std::atan2(out.a_lat_cmd, 9.80665) * 180. / std::acos(-1.), 47., 1.e-5);
+}
+
+TEST(RecoveryGuidance, RechecksPreviousCommandOnlyAfterRejectedStep)
+{
+    using Input = estimation::PredictInput;
+    estimation::PredictParams limits{};
+    const Input latch{20, 100, 0, 4};
+    const Input prior{20, 100, 0, 2};
+    RecoveryGuidance control{100'000, 0.F, prior};
+    Input out{};
+    int calls = 0;
+    bool hold_safe = true;
+    const auto check = [&](const Input & command) {
+        if (++calls == 1) {
+            EXPECT_LT(command.a_lat_cmd, prior.a_lat_cmd);
+            return false;
+        }
+        EXPECT_EQ(command.a_lat_cmd, prior.a_lat_cmd);
+        return hold_safe;
+    };
+    ASSERT_TRUE(control.stepTowardNominal(latch, 0, 150'000, 50'000, limits, 9.81, check, out));
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(out.a_lat_cmd, prior.a_lat_cmd);
+    calls = 0;
+    hold_safe = false;
+    EXPECT_FALSE(control.stepTowardNominal(latch, 0, 150'000, 50'000, limits, 9.81, check, out));
+    EXPECT_EQ(calls, 2);
+    calls = 0;
+    Input changed = latch;
+    changed.V_cmd += 1.F;
+    EXPECT_FALSE(control.stepTowardNominal(changed, 0, 150'000, 50'000, limits, 9.81, check, out));
+    EXPECT_EQ(calls, 1);
+}
+
+TEST(RecoveryGuidance, NoReuseOnEntryExpiredHistoryOrRepeatedStamp)
+{
+    using Input = estimation::PredictInput;
+    estimation::PredictParams limits{};
+    const Input latch{20, 100, 0, 4};
+    RecoveryGuidance control{};
+    Input out{};
+    int calls = 0;
+    const auto reject = [&](const Input &) { ++calls; return false; };
+    EXPECT_FALSE(control.stepTowardNominal(latch, 0, 100'000, 50'000, limits, 9.81, reject, out));
+    EXPECT_EQ(calls, 1);
+    control = {100'000, 0.F, latch};
+    EXPECT_FALSE(control.stepTowardNominal(latch, 0, 100'000, 50'000, limits, 9.81, reject, out));
+    EXPECT_EQ(calls, 2);
+    EXPECT_FALSE(control.stepTowardNominal(latch, 0, 200'001, 50'000, limits, 9.81, reject, out));
+    EXPECT_FALSE(control.stepTowardNominal(latch, 0, 99'999, 50'000, limits, 9.81, reject, out));
+    EXPECT_FALSE(control.stepTowardNominal(latch, NAN, 150'000, 50'000, limits, 9.81, reject, out));
+    EXPECT_EQ(calls, 2);
+}
+
 TEST(RecoveryGuidance, DampsRollAndPreservesLongitudinalInputs)
 {
     RecoveryGuidance control{};

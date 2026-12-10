@@ -709,6 +709,13 @@ void DistributedManeuverSelectionRuntime::drainWorkerOutput()
                 m_decision_publisher->publish(message);
             }
             latest_control_decision = output->decision;
+            const auto & recovery = output->recovery_trace;
+            if (recovery.event) {
+                RCLCPP_INFO(m_node.get_logger(),
+                    "[recovery] vehicle=%d stamp_us=%llu event=%s reason=%s peer=%d",
+                    m_vehicle_id, static_cast<unsigned long long>(output->decision.recovery_timestamp_us),
+                    recovery.event, recovery.reason, recovery.peer);
+            }
             RCLCPP_DEBUG(
                 m_node.get_logger(),
                 "[maneuver-selection] vehicle=%d selected_epoch=%llu "

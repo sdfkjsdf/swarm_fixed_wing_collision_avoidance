@@ -99,6 +99,13 @@ RUN_DURATION_SECONDS=200 \
 scripts/run_hybrid_1rpi_4local_case.sh avoidance
 ```
 
+For the nominal-step hybrid experiment, use the installed
+`collision_avoidance/config/amac_nominal_step_hybrid.yaml` as
+`AMAC_POLICY_CONFIG` with the same package revision on both hosts.
+The hybrid profile keeps the individual return checks and 18 m flocking
+target. It leaves Gazebo lockstep off. Both sides need synchronized clocks
+and the PX4 instances need the normal DDS timestamp translation.
+
 The runner rejects duplicate or missing assignments: vehicle 0 is remote and
 vehicles 1..4 are local exactly once. Remote stdout is retained as the local
 `guidance_0.log`, so the existing activation-time checks and offline analyzer
@@ -245,7 +252,7 @@ optional formation entry gate.
 
 **Optional Recovery during the handoff interval**
 
-The simulation parameter `amac_recovery_mode` has three values. It applies
+The simulation parameter `amac_recovery_mode` has four values. It applies
 to the individual AMAC policy with `amac_full_horizon_ad_enabled` enabled.
 
 Keep the stage-1 source constant when comparing Recovery laws. The
@@ -257,6 +264,7 @@ A 152 ms PX4 fusion delay alone prevents the raw 100 ms gate from opening.
 | `disabled` (default) | Keep the coordinated emergency command. |
 | `roll_damping` | Use a zero bank reference with proportional and derivative roll feedback. |
 | `nearest_alignment` | Match the horizontal ground course of the peer with the smallest future 3D DCPA across all other aircraft. |
+| `nominal_step` | Move the bank command toward the current nominal guidance command, with a freshly checked hold as a fallback. |
 
 For alignment, the reference bank is
 `atan2(0.55 * horizontal_speed * wrapped_course_error, g)`. Opposite
@@ -264,16 +272,59 @@ courses with an ambiguous turn direction use a zero reference. The two
 controllers use `reference + 0.35 * (reference - roll) - 0.12 * roll_rate`.
 The target bank is limited to 25 degrees and the command slews from the
 previous command at up to 60 degrees per second. These experimental
-gains and limits are project choices. Each update checks a single input.
+gains and limits are project choices. Each PD update checks a single input.
+
+Use `config/amac_nominal_step_sitl.yaml` for the experimental non-PD mode.
+It preserves the safety margins, release dwell and odometry selection from
+`config/amac_dcpa_odometry_sitl.yaml` and opts into Gazebo lockstep timing. The bank target comes from the current nominal
+lateral acceleration and is clipped to ±25 degrees. The first step starts
+from the actuator-limited emergency command. Later steps start from the
+last accepted Recovery command. The slew rate is at most 60 degrees per
+second and each update advances by at most one period (3 degrees at 50 ms).
+Speed and altitude targets stay with the latched maneuver.
+
+If the proposed step fails, the worker may recheck the last distinct
+Recovery input against the latest state and peer reports. This applies
+only during continuous Recovery with matching longitudinal targets and a
+previous command no older than two periods. The worker evaluates at most
+two inputs per update, without an optimizer. On first entry there is no
+previous Recovery input to hold.
 
 The command must pass the configured AD margin through the full horizon
 against nominal and reported active peer commands. The worker also checks
-next-tick DCPA for each affected pair. A stale peer report, failed check or
-loss of clearance restores the latched emergency command. Recovery may
-continue during the handoff dwell. If nominal guidance is already safe
-on the first clear tick, Recovery is skipped.
+next-tick DCPA for each affected pair. Stale peer reports, loss of clearance,
+or rejection of all eligible inputs restore the latched emergency command.
+Recovery may continue during the handoff dwell. If nominal guidance is
+already safe on the first clear tick, Recovery is skipped.
 
-When Recovery is enabled, an asynchronous selection result or coordination
+During `nominal_step`, an incomplete return evaluation prevents both
+handoff and entry into Recovery. An aircraft already in Recovery may
+hold its exact previous input for up to two trajectory periods (100 ms)
+since the last complete evaluation. Each hold requires fresh peer reports,
+a valid current-command monitor, live CPA clearance and a new forecast
+against every peer. Holds never extend this deadline. The normal handoff
+still needs a continuous 250 ms of passing evaluations in the SITL profile.
+The local guidance log identifies holds and fallbacks with the decision
+timestamp, the last limiting check and the peer ID when applicable.
+
+**Simulation clock**
+
+The `amac_sitl_lockstep` parameter defaults to false. Use it only with
+the five local PX4 instances in one Gazebo Classic world. The scenario
+runner sets `PX4_PARAM_UXRCE_DDS_SYNCT=0` for this profile and keeps
+PX4 parameter writes in the run directory. The shared simulator sensor
+clock then reaches all workers without a separate host-clock translation
+per agent. The worker drains incoming data asynchronously and makes at
+most one decision per local sensor instant. The nominal target retains
+the observation time used by the controller, including on a repeated
+publication. Hardware and remote guidance require their own time base.
+
+The bag summary includes `selection_timing`. It reports first qualification,
+repeated decision stamps, common epochs and the spread of first recorder
+receipts per epoch. Receipt spread includes scheduling and transport.
+Only worker-side traces can establish local cache contents at evaluation.
+
+Outside lockstep, an asynchronous selection result or coordination
 commit can require a decision between trajectory frames. The worker advances
 the Belief and covariance to its local decision time using published input
 history. Missing history prevents certification. Future or expired reports

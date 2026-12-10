@@ -100,7 +100,8 @@ inline bool validParams(const ManeuverSelectionWorkerParams & params) noexcept
                 || params.joint_return_enabled || params.dependency_return_enabled
                 || params.cpa_guard_return_enabled || !params.evaluator_params.full_horizon_ad_enabled
                 || (params.recovery_mode != RecoveryMode::RollDamping
-                    && params.recovery_mode != RecoveryMode::NearestAlignment)))
+                    && params.recovery_mode != RecoveryMode::NearestAlignment
+                    && params.recovery_mode != RecoveryMode::NominalStep)))
         || (params.joint_return_enabled + params.dependency_return_enabled
             + params.cpa_guard_return_enabled > 1)
         || (params.cpa_guard_return_enabled && !params.evaluator_params.full_horizon_ad_enabled)

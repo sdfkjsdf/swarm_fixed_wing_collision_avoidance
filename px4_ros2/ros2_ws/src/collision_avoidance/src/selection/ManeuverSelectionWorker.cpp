@@ -447,6 +447,12 @@ bool ManeuverSelectionWorker::processPending(
     if (!m_has_latest_belief) {
         return finish_without_frame();
     }
+    // In SITL, consume incoming packets immediately but evaluate at most
+    // once per local sensor instant. A result arriving between sensor ticks
+    // is handled on the next observation, without replaying a stale frame.
+    if (m_params.sitl_lockstep && m_latest_belief_timestamp_us <= m_last_processing_timestamp_us) {
+        return finish_without_frame();
+    }
 
     // Fresh input keeps its source time. Between inputs, let due frames run
     // using elapsed monotonic time, as the existing command-history publisher
@@ -460,8 +466,12 @@ bool ManeuverSelectionWorker::processPending(
         m_has_latest_state = false;
         return finish_without_frame();
     }
+    // In lockstep, advancing by host elapsed time creates different clocks
+    // on the five workers when Gazebo pauses or runs below real time.
+    // Retain the wall-time outage check above. Only a local observation
+    // advances the scheduling clock, including during asynchronous commits.
     const std::uint64_t due_time_us = std::max(m_last_processing_timestamp_us,
-        m_latest_belief_timestamp_us + elapsed_us);
+        m_latest_belief_timestamp_us + (m_params.sitl_lockstep ? 0 : elapsed_us));
     if (due_time_us - m_latest_belief_sample_timestamp_us
         > m_params.maximum_belief_delay_us) {
         m_has_latest_state = false;

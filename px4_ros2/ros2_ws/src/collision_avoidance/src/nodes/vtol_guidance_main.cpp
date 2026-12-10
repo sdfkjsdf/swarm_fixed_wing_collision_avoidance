@@ -46,6 +46,7 @@ int main(int argc, char * argv[])
     node->declare_parameter<std::string>("amac_recovery_mode", "disabled");
     node->declare_parameter<bool>("amac_dcpa_use_compensated_belief", false);
     node->declare_parameter<bool>("amac_dcpa_use_odometry", false);
+    node->declare_parameter<bool>("amac_sitl_lockstep", false);
     node->declare_parameter<double>("amac_active_switch_cost_margin", 0.0);
     node->declare_parameter<double>(
         "amac_active_switch_minimum_ad_margin_m", 0.0);
@@ -235,8 +236,12 @@ int main(int argc, char * argv[])
         using collision_avoidance::selection::RecoveryMode;
         if (recovery == "roll_damping") params.recovery_mode = RecoveryMode::RollDamping;
         else if (recovery == "nearest_alignment") params.recovery_mode = RecoveryMode::NearestAlignment;
+        else if (recovery == "nominal_step") params.recovery_mode = RecoveryMode::NominalStep;
         else if (recovery != "disabled") throw std::invalid_argument("Invalid amac_recovery_mode");
         params.dcpa_use_odometry = node->get_parameter("amac_dcpa_use_odometry").as_bool();
+        params.sitl_lockstep = node->get_parameter("amac_sitl_lockstep").as_bool();
+        formation->setSitlLockstep(params.sitl_lockstep);
+        if (params.sitl_lockstep) RCLCPP_INFO(node->get_logger(), "AMAC clock=Gazebo lockstep");
         RCLCPP_INFO(node->get_logger(), "AMAC DCPA odometry=%d", params.dcpa_use_odometry);
         params.dcpa_use_compensated_belief =
             node->get_parameter("amac_dcpa_use_compensated_belief").as_bool();

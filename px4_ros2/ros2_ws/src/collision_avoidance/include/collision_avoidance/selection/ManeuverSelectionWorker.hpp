@@ -110,6 +110,8 @@ struct ManeuverSelectionWorkerParams
     // fusion-horizon experiment is explicitly enabled.
     bool dcpa_use_compensated_belief{false};
     bool dcpa_use_odometry{false};
+    // Only for local lockstep PX4 instances sharing one Gazebo clock.
+    bool sitl_lockstep{false};
     bool joint_return_enabled{false};
     bool dependency_return_enabled{false};
     bool cpa_guard_return_enabled{false};
@@ -536,6 +538,14 @@ inline bool v4HorizonFailClosedRequested(
         && safe_control_status == SafeControlSetStatus::SearchSetInfeasible;
 }
 
+// Local, non-wire diagnostics. Labels point to string literals only.
+struct RecoveryTrace
+{
+    const char * event{};
+    const char * reason{};
+    int peer{-1};
+};
+
 struct ManeuverSelectionWorkerOutput
 {
     std::uint64_t generated_timestamp_us{0};
@@ -548,6 +558,7 @@ struct ManeuverSelectionWorkerOutput
     bool has_decision{false};
     ReturnReport return_report{};
     DependencyReport dependency_report{};
+    RecoveryTrace recovery_trace{};
 };
 
 class ManeuverSelectionWorker
@@ -831,6 +842,9 @@ private:
         std::array<estimation::PredictInput, kMaximumSelectionAircraft> selected_inputs{};
         DependencyReport evidence{};
         std::array<std::uint64_t, kMaximumSelectionAircraft> state_stamps{};
+        const char * peer_error{};
+        int failed_peer{-1};
+        bool peers_valid{false};
         bool reverse_safe{false};
         bool attempted{false};
         bool valid{false};
@@ -848,7 +862,8 @@ private:
     const estimation::ReceivedTrajectoryIntent * latestPeerAnchor(std::size_t id) const;
     bool dcpaClear(std::uint64_t now_us) const;
     bool recoveryCommand(std::uint64_t now_us, const NominalIntentSet & nominal,
-                         const estimation::PredictInput & latch, estimation::PredictInput & out);
+                         const estimation::PredictInput & latch, estimation::PredictInput & out,
+                         bool hold_only, RecoveryTrace & trace);
     bool peerRecoveryIntent(std::size_t id, std::uint64_t now_us);
     bool buildNominalIntentSet(
         std::uint64_t now_us,

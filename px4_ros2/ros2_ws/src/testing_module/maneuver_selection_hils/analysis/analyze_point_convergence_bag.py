@@ -18,6 +18,7 @@ import rosbag2_py
 from rclpy.serialization import deserialize_message
 from rosidl_runtime_py.utilities import get_message
 from trajectory_intent_records import iter_candidate_intents
+from selection_timing import selection_timing_summary
 
 
 AIRCRAFT_COUNT = 5
@@ -1755,6 +1756,7 @@ def analyze(args):
         "activation_state_diagnostics": activation_state_summary(decisions),
         "formation_gate_diagnostics": formation_gate_summary(decisions),
         "post_release_diagnostics": post_release_summary(decisions),
+        "selection_timing": selection_timing_summary(intents, decisions, int(grid_ns[0])),
         "trajectory_intent_diagnostics": trajectory_intent_summary(
             intents, decisions, int(grid_ns[0])),
         "formation_override_diagnostics": formation_override_summary(

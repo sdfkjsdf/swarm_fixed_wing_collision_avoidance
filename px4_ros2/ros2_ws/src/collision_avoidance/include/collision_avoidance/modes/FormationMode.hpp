@@ -101,6 +101,8 @@ public:
         m_dcpa_odometry_callback_mt = std::move(callback);
     }
 
+    void setSitlLockstep(bool enabled) { m_sitl_lockstep_mt = enabled; }
+
     void setNominalSetpointCallback(
         std::function<void(
             const collision_avoidance::selection::
@@ -199,7 +201,14 @@ private:
     std::atomic<bool> m_rt_running_mt2rt{false};
 
     /* ── rt → mt: 최종 setpoint 채널 ── */
-    collision_avoidance::types::FwSetpointQueue m_output_queue_rt2mt{};
+    struct TimedSetpoint {
+        collision_avoidance::types::FwSetpoint command{};
+        std::uint64_t sample_us{};
+    };
+    collision_avoidance::common::SpscQueue<TimedSetpoint,
+        collision_avoidance::types::kSetpointQueueCapacity> m_output_queue_rt2mt{};
+    bool m_sitl_lockstep_mt{};
+    std::uint64_t m_output_sample_us_mt{};
 
     /* ── mt: updateSetpoint 의 hold-last 버퍼 ── */
     collision_avoidance::types::FwSetpoint m_last_output_mt{};

@@ -7,7 +7,7 @@
 
 namespace collision_avoidance::selection
 {
-enum class RecoveryMode : std::uint8_t { Disabled, RollDamping, NearestAlignment };
+enum class RecoveryMode : std::uint8_t { Disabled, RollDamping, NearestAlignment, NominalStep };
 
 // An aborted recovery must earn re-entry with a new round of peer
 // execution reports. First entry, emergency fallback and normal release
@@ -49,9 +49,65 @@ struct RecoveryGuidance
     std::uint64_t stamp_us{};
     float previous_roll{};
     Input input{};
+    // A hold cannot refresh the age of the last complete return evaluation.
+    std::uint64_t evaluated_us{};
 
-    // Both laws share the same bank and slew limits and retain the speed
-    // and altitude of the coordinated command. Angles are in radians.
+    bool sameLongitudinal(const Input & latch) const noexcept
+    {
+        return input.V_cmd == latch.V_cmd && input.h_dot_cmd == latch.h_dot_cmd
+            && (input.h_cmd == latch.h_cmd || (std::isnan(input.h_cmd) && std::isnan(latch.h_cmd)));
+    }
+
+    bool mayRecheckHold(const Input & latch, std::uint64_t now, std::uint64_t period) const noexcept
+    {
+        return period && stamp_us && evaluated_us && evaluated_us <= stamp_us
+            && now >= stamp_us && now - evaluated_us <= 2 * period && sameLongitudinal(latch);
+    }
+
+    static constexpr double max_bank = 0.4363323129985824; // 25 deg
+    static constexpr double max_slew = 1.0471975512; // 60 deg/s
+
+    // Move the commanded bank toward the current nominal lateral command.
+    // Only a continuing Recovery may hold its previous command, and only
+    // after a new forecast with the very same inputs used for the step.
+    template<class Certify>
+    bool stepTowardNominal(const Input & latch, float nominal_acceleration,
+                           std::uint64_t now, std::uint64_t period,
+                           const estimation::PredictParams & limits, double gravity,
+                           Certify && certify, Input & out) const
+    {
+        if (!now || !period || now < stamp_us || !std::isfinite(nominal_acceleration)
+            || !std::isfinite(latch.a_lat_cmd) || !std::isfinite(gravity) || gravity <= 0.
+            || !std::isfinite(limits.phi_setpoint_rate_max) || limits.phi_setpoint_rate_max <= 0.F
+            || !std::isfinite(limits.a_lat_max) || limits.a_lat_max <= 0.F) return false;
+        if (stamp_us && now - stamp_us > 2 * period) return false;
+        // The discrete turn table and predictor can round the same maximum
+        // bank to adjacent floats. Start from the actuator-limited command.
+        const double prior = stamp_us ? input.a_lat_cmd
+            : std::clamp(latch.a_lat_cmd, -limits.a_lat_max, limits.a_lat_max);
+        if (!std::isfinite(prior) || std::abs(prior) > limits.a_lat_max) return false;
+        const auto elapsed = stamp_us ? std::min(now - stamp_us, period) : period;
+        const double slew = elapsed * 1.e-6 * std::min(double(limits.phi_setpoint_rate_max), max_slew);
+        const double bank = std::atan2(prior, gravity);
+        const double target = std::clamp(std::atan2(double(nominal_acceleration), gravity),
+                                         -max_bank, max_bank);
+        Input step = latch;
+        const double accel = gravity * std::tan(std::clamp(target, bank - slew, bank + slew));
+        step.a_lat_cmd = static_cast<float>(std::clamp(accel, -double(limits.a_lat_max),
+                                                      double(limits.a_lat_max)));
+        if (certify(step)) {
+            out = step;
+            return true;
+        }
+        // Never bring back a command from a different longitudinal setpoint.
+        if (!stamp_us || step.a_lat_cmd == input.a_lat_cmd || !sameLongitudinal(latch)
+            || !certify(input)) return false;
+        out = input;
+        return true;
+    }
+
+    // PD laws retain the speed and altitude of the coordinated command.
+    // Angles are in radians.
     bool propose(RecoveryMode mode, const State & own, float target_course,
                  const Input & latch, std::uint64_t now, std::uint64_t period,
                  const estimation::PredictParams & limits, double gravity, Input & out) const
@@ -76,14 +132,13 @@ struct RecoveryGuidance
         } else if (mode != RecoveryMode::RollDamping) {
             return false;
         }
-        constexpr double max_bank = 0.4363323129985824; // 25 deg
         reference = std::clamp(reference, -max_bank, max_bank);
         const double rate = continuing && dt > 0.
             ? std::clamp((own.phi - previous_roll) / dt,
                     -double(limits.phi_rate_max), double(limits.phi_rate_max)) : 0.;
         const double target = std::clamp(reference + 0.35 * (reference - own.phi)
             - 0.12 * rate, -max_bank, max_bank);
-        const double slew = dt * std::min(double(limits.phi_setpoint_rate_max), 1.0471975512);
+        const double slew = dt * std::min(double(limits.phi_setpoint_rate_max), max_slew);
         const double cmd = gravity * std::tan(std::clamp(target, bank - slew, bank + slew));
         out = latch;
         out.a_lat_cmd = static_cast<float>(std::clamp(cmd, -double(limits.a_lat_max),

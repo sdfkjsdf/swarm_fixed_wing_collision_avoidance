@@ -300,6 +300,30 @@ if [[ ! -f "${AMAC_POLICY_CONFIG}" ]]; then
     echo "[run] ERROR: AMAC policy config not found: ${AMAC_POLICY_CONFIG}"
     exit 2
 fi
+# All five PX4 instances in one Gazebo Classic world share its sensor clock.
+# Keep this opt-in and isolate parameter writes from the bench rootfs.
+lockstep=$(python3 - "${AMAC_POLICY_CONFIG}" <<'PYCLOCK'
+import sys
+import yaml
+with open(sys.argv[1]) as stream:
+    config = yaml.safe_load(stream) or {}
+print(int(config.get("/**", {}).get("ros__parameters", {}).get("amac_sitl_lockstep") is True))
+PYCLOCK
+) || exit 2
+if [[ "${lockstep}" == 1 ]]; then
+    if [[ -n "${REMOTE_GUIDANCE_ID}" || "${LOCAL_GUIDANCE_IDS_CSV}" != "0,1,2,3,4" ]]; then
+        echo "[run] amac_sitl_lockstep requires five local Gazebo instances" >&2
+        exit 2
+    fi
+    if [[ "${PX4_PARAM_UXRCE_DDS_SYNCT:-0}" != 0 ]]; then
+        echo "[run] amac_sitl_lockstep conflicts with PX4_PARAM_UXRCE_DDS_SYNCT" >&2
+        exit 2
+    fi
+    export PX4_PARAM_UXRCE_DDS_SYNCT=0
+    PX4_SIM_INSTANCE_ROOT=$(realpath -m "${LOG_DIR}/px4_instances") || exit 2
+    export PX4_SIM_INSTANCE_ROOT
+    echo "[run] clock=Gazebo lockstep, per-agent timestamp translation off"
+fi
 if [[ "${GUIDANCE_MODE}" == "point_convergence" ]] \
         && ! grep -Eq 'test_guidance_mode:[[:space:]]*point_convergence' \
             "${GUIDANCE_CONFIG}"; then
