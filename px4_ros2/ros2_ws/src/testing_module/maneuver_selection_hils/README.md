@@ -172,13 +172,129 @@ the HILS runner.
 
 Selection and execution are separate. Selection proposals are refreshed at
 4 Hz, while the existing 20 Hz trajectory refresh monitors ownship-versus-
-threat AD. Under `amac_ad_threshold`, `AD < 0` starts avoidance. For the sweep
-profile the worker checks the full common horizon for joint nominal flight,
-the transition against peers still avoiding, and the selected combination
-after release. It also requires fresh peer confirmations from this episode.
-The default sweep profile uses 1 m of extra AD and 250 ms of continuous
-clearance. An invalid sample breaks that interval. There is no reactivation
-lockout. Under `continuous_v4`, AMAC activation and latching stay
+threat AD. Under `amac_ad_threshold`, `AD < 0` starts avoidance. The default
+AMAC policy has two independent checks during avoidance.
+
+**Stage 1 — Is the original conflict clear?** Wadley et al. (2013),
+*Development of an Automatic Aircraft Collision Avoidance System for Fighter
+Aircraft*, §IV.A, p. 10 (AIAA 2013-4727), describe an alternative to the
+range-rate and timeout rule in Turner et al. (2012), §4.6. The alternative
+compares the predicted closest approach with the original activation
+criterion. The papers do not name this rule “DCAS”.
+
+For each affected ownship–peer pair, let `r` and `v` be its relative 3D
+position and velocity at the same time. The project evaluates
+`t_CPA = max(0, -dot(r,v)/dot(v,v))` and `DCPA = norm(r + v*t_CPA)`.
+Equal velocities or a closest approach in the past use current range.
+There is no 4.5 s cutoff on this projection. The comparison is strict.
+Every affected pair must satisfy `DCPA > MASD_at_first_trigger`.
+
+Project choices include tracking directly unsafe peers and the originators
+of new coordinated requests. A newly affected peer gets its own threshold.
+Changes of maneuver do not overwrite earlier thresholds. The result,
+`cpa_clear`, is rechecked until handoff and may revert to false.
+
+**Stage 1 state source for the individual AMAC policy**
+
+Both switches default to false. Enable at most one. The flight controller
+and the selection worker must share the same time base.
+
+| Configuration | Ownship and peer state sources |
+| --- | --- |
+| Both off | Ownship EKF sample within two trajectory refresh periods, plus peer trajectory state aligned using its reported execution input. |
+| `amac_dcpa_use_compensated_belief: true` | Same sources with the age check applied to the compensated EKF publication. The raw sample must still postdate the trigger and fit `maximum_belief_delay_us`. |
+| `amac_dcpa_use_odometry: true` | Common-NED `vehicle_odometry` position and velocity for both ownship and every affected peer. |
+
+For the odometry trial, point `AMAC_POLICY_CONFIG` at
+[the SITL profile](config/amac_dcpa_odometry_sitl.yaml). It keeps the
+18 m flocking target and roll-damping Recovery. The worker receives the
+existing Formation subscriptions to `/common/px4_<id>/trans_vehicle_odometry`
+through a separate queue. An odometry callback cannot trigger a new
+trajectory prediction. At the scheduled decision time, the worker selects
+the newest non-future sample per aircraft and advances each position to
+that time using its measured NED velocity. Both sample timestamps must
+postdate the pair's first trigger. The freshness bound is two trajectory
+refresh periods (100 ms by default). A missing or stale track, invalid
+frame, non-finite vector or queue overflow blocks clearance. An estimator
+reset discards that aircraft's older history. There is no fallback to
+Belief in the odometry check.
+
+All three configurations use Belief and its covariance for prediction,
+AD, the original per-pair MASD, the nominal handoff forecast and the
+Recovery command forecast. Only the instantaneous stage-1 check changes.
+
+**Existing handoff check — Can nominal guidance resume?**
+The return policy checks each ownship–peer pair over the common horizon.
+It uses the latest flocking or leader–follower command for ownship and
+checks both nominal flight and continued avoidance for an active peer.
+A conflict between two other aircraft does not veto release. No fleet
+release vote is required. A fresh conflict request from the same
+coordination component still blocks release.
+
+The worker checks the committed avoidance candidates now and again after
+one trajectory refresh (50 ms by default) of nominal ownship motion. The
+projection uses the current commands and propagates state and uncertainty.
+It cannot anticipate new guidance or a different coordinated selection.
+The sweep profile requires both checks to pass continuously for 250 ms,
+with at least 1 m of extra AD in the handoff check.
+Missing inputs or a failed check reset the interval. There is no lockout.
+Reason 4 denotes an individual return. During the active episode the
+post-release margin covers the local checks performed up to the first
+failing stage. An inactive all-nominal diagnostic may still be used by the
+optional formation entry gate.
+
+**Optional Recovery during the handoff interval**
+
+The simulation parameter `amac_recovery_mode` has three values. It applies
+to the individual AMAC policy with `amac_full_horizon_ad_enabled` enabled.
+
+Keep the stage-1 source constant when comparing Recovery laws. The
+original three-way Recovery experiment used compensated Belief throughout.
+A 152 ms PX4 fusion delay alone prevents the raw 100 ms gate from opening.
+
+| Value | Action after CPA clearance when the evaluated nominal return is unsafe |
+| --- | --- |
+| `disabled` (default) | Keep the coordinated emergency command. |
+| `roll_damping` | Use a zero bank reference with proportional and derivative roll feedback. |
+| `nearest_alignment` | Match the horizontal ground course of the peer with the smallest future 3D DCPA across all other aircraft. |
+
+For alignment, the reference bank is
+`atan2(0.55 * horizontal_speed * wrapped_course_error, g)`. Opposite
+courses with an ambiguous turn direction use a zero reference. The two
+controllers use `reference + 0.35 * (reference - roll) - 0.12 * roll_rate`.
+The target bank is limited to 25 degrees and the command slews from the
+previous command at up to 60 degrees per second. These experimental
+gains and limits are project choices. Each update checks a single input.
+
+The command must pass the configured AD margin through the full horizon
+against nominal and reported active peer commands. The worker also checks
+next-tick DCPA for each affected pair. A stale peer report, failed check or
+loss of clearance restores the latched emergency command. Recovery may
+continue during the handoff dwell. If nominal guidance is already safe
+on the first clear tick, Recovery is skipped.
+
+When Recovery is enabled, an asynchronous selection result or coordination
+commit can require a decision between trajectory frames. The worker advances
+the Belief and covariance to its local decision time using published input
+history. Missing history prevents certification. Future or expired reports
+remain invalid. Peer timestamps cannot advance the local clock.
+
+After an actual Recovery abort, the first certified retry starts a confirmation
+interval. A later certified command may resume Recovery after at least one
+trajectory period (50 ms here), once every peer has reported execution status
+dated after the first passing check. A failed check, clock regression or gap
+longer than two periods restarts confirmation. The emergency command remains
+in effect while confirmation is pending. This gate does not delay the first
+Recovery entry, emergency fallback or a separately certified nominal handoff.
+
+`command_execution_requested` covers both types of override.
+`recovery_active` distinguishes Recovery from emergency execution.
+`recovery_timestamp_us` dates the status report in either mode.
+Peers use `recovery_input` when the flag is set. The discrete candidate
+remains available as a fallback. Rebuild all participants and bag readers
+together after the `ManeuverCoordination` interface change.
+
+Under `continuous_v4`, AMAC activation and latching stay
 disabled; every newly coordinated V4 tuple is eligible for execution.
 Under `horizon_gated_v4`, AMAC activation remains separate and V4 execution is
 controlled by the 4.5 s robust-cone horizon gate described above. V4

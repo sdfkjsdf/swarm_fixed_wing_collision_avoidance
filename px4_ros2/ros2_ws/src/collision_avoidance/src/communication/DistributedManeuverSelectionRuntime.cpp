@@ -181,6 +181,10 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
                         ConstSharedPtr message) {
                     selection::ManeuverSelectionPeerDecision decision;
                     decision.vehicle_id = message->vehicle_id;
+                    decision.recovery_active = message->recovery_active;
+                    decision.recovery_timestamp_us = message->recovery_timestamp_us;
+                    const auto & recovery = message->recovery_input;
+                    decision.recovery_input = {recovery[0], recovery[1], recovery[2], recovery[3]};
                     decision.selection_timestamp_us =
                         message->selection_timestamp_us;
                     decision.local_selection_epoch =
@@ -499,6 +503,11 @@ void DistributedManeuverSelectionRuntime::drainWorkerOutput()
                 message.selection_timestamp_us =
                     decision.selection_timestamp_us;
                 message.vehicle_id = decision.vehicle_id;
+                message.recovery_active = decision.recovery_active;
+                message.recovery_timestamp_us = decision.recovery_timestamp_us;
+                const auto & command = decision.ownship_input;
+                message.recovery_input = {command.V_cmd, command.h_cmd,
+                                          command.h_dot_cmd, command.a_lat_cmd};
                 message.aircraft_count = static_cast<std::uint8_t>(
                     decision.aircraft_count);
                 message.local_selection_epoch =

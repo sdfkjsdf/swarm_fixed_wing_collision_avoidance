@@ -170,6 +170,16 @@ bool ManeuverSelectionWorker::pushOwnshipBelief(
     return true;
 }
 
+bool ManeuverSelectionWorker::pushDcpaOdometry(const DcpaOdometrySample & sample) noexcept
+{
+    if (!m_params.dcpa_use_odometry || sample.vehicle_id < 0
+        || sample.vehicle_id >= m_params.total_agent_count) return false;
+    if (m_input_storage->odometry.try_push(sample)) return true;
+    m_input_storage->odometry_lost.store(true, std::memory_order_release);
+    m_dropped_inputs.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
 bool ManeuverSelectionWorker::pushAirspeed(
     const ManeuverSelectionAirspeedSnapshot & snapshot) noexcept
 {
@@ -348,6 +358,16 @@ bool ManeuverSelectionWorker::processPending(
     if (measure) pipeline.start_ns = StoppedStageTiming::now();
     bool consumed_input = false;
     if (run_selection_inline) m_evaluation_worker.processOneForTest();
+    if (m_params.dcpa_use_odometry) {
+        auto & storage = *m_input_storage;
+        const auto count = storage.odometry.sizeForConsumer();
+        for (std::size_t i = 0; i < count; ++i) {
+            storage.dcpa_tracks.observe(*storage.odometry.try_pop());
+        }
+        if (storage.odometry_lost.exchange(false, std::memory_order_acq_rel)) {
+            storage.dcpa_tracks = {};
+        }
+    }
     bool accepted_belief = false;
     const auto input_count = m_input_storage->inbox.drainTo(m_input_storage->batch);
     for (std::size_t index = 0; index < input_count; ++index) {
@@ -576,19 +596,28 @@ bool ManeuverSelectionWorker::processPending(
     if ((selection_due || selection_completed || trajectory_refreshed || coordination_committed
          || retry_return)
         && m_has_selected_combination) {
-        // AMAC peers use the current decision message for post-release safety
-        // acknowledgement and selected-intent awareness. Publish that state
-        // with the 20 Hz trajectory refresh; an unrelated V4 shadow evaluator
-        // must never be the mechanism that supplies this heartbeat.
+        // AMAC peers need the latest nominal command and execution mode
+        // for individual return checks. Publish these at the 20 Hz trajectory
+        // refresh independently of any V4 shadow evaluator.
         const auto begin = measure ? StoppedStageTiming::now() : 0;
-        updateActivationState(
-            now_us,
-            selection_due || selection_completed || trajectory_refreshed || coordination_committed
-                || retry_return,
-            output);
+        // A selection result or peer agreement can arrive between trajectory
+        // frames. In recovery mode the outgoing execution report and the
+        // return check must refer to the same local instant. Never advance
+        // the clock from a peer stamp or change the trajectory schedule.
+        auto activation_us = now_us;
+        if (m_params.recovery_mode != RecoveryMode::Disabled && now_us < due_time_us) {
+            activation_us = due_time_us;
+            // On missing input history the old state keeps its original
+            // stamp. buildActivationSample rejects that mismatch, so neither
+            // recovery nor release can be certified from the cached state.
+            prepareStateAt(activation_us);
+            m_last_processing_timestamp_us = activation_us;
+            output.generated_timestamp_us = activation_us;
+        }
+        updateActivationState(activation_us, true, output);
         if (measure) {
             const auto end = StoppedStageTiming::now();
-            timing[timing_count++] = {now_us, m_selection_epoch, 0, begin, end, 3, 0, false, false};
+            timing[timing_count++] = {activation_us, m_selection_epoch, 0, begin, end, 3, 0, false, false};
         }
     }
 

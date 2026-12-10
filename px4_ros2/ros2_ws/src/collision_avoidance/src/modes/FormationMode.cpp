@@ -51,6 +51,12 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
             "/common/px4_" + std::to_string(n) + "/trans_vehicle_odometry",
             qos,
             [this, n](const VehicleOdometry::UniquePtr msg) {
+                if (m_dcpa_odometry_callback_mt) {
+                    m_dcpa_odometry_callback_mt({n, msg->timestamp_sample, msg->position,
+                        msg->velocity, msg->reset_counter,
+                        msg->pose_frame == VehicleOdometry::POSE_FRAME_NED
+                            && msg->velocity_frame == VehicleOdometry::VELOCITY_FRAME_NED});
+                }
                 const auto sample = msg->timestamp_sample ? msg->timestamp_sample : msg->timestamp;
                 if (!sample || msg->pose_frame != VehicleOdometry::POSE_FRAME_NED
                     || msg->velocity_frame != VehicleOdometry::VELOCITY_FRAME_NED) return;

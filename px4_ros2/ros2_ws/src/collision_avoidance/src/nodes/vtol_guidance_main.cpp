@@ -43,6 +43,9 @@ int main(int argc, char * argv[])
     node->declare_parameter<bool>("amac_joint_return_enabled", false);
     node->declare_parameter<bool>("amac_dependency_return_enabled", false);
     node->declare_parameter<bool>("amac_cpa_guard_return_enabled", false);
+    node->declare_parameter<std::string>("amac_recovery_mode", "disabled");
+    node->declare_parameter<bool>("amac_dcpa_use_compensated_belief", false);
+    node->declare_parameter<bool>("amac_dcpa_use_odometry", false);
     node->declare_parameter<double>("amac_active_switch_cost_margin", 0.0);
     node->declare_parameter<double>(
         "amac_active_switch_minimum_ad_margin_m", 0.0);
@@ -228,6 +231,17 @@ int main(int argc, char * argv[])
             "maneuver_selection_exhaustive_test_mode").as_bool();
         params.interaction_graph_params.enabled = node->get_parameter(
             "amac_interaction_graph_enabled").as_bool();
+        const auto recovery = node->get_parameter("amac_recovery_mode").as_string();
+        using collision_avoidance::selection::RecoveryMode;
+        if (recovery == "roll_damping") params.recovery_mode = RecoveryMode::RollDamping;
+        else if (recovery == "nearest_alignment") params.recovery_mode = RecoveryMode::NearestAlignment;
+        else if (recovery != "disabled") throw std::invalid_argument("Invalid amac_recovery_mode");
+        params.dcpa_use_odometry = node->get_parameter("amac_dcpa_use_odometry").as_bool();
+        RCLCPP_INFO(node->get_logger(), "AMAC DCPA odometry=%d", params.dcpa_use_odometry);
+        params.dcpa_use_compensated_belief =
+            node->get_parameter("amac_dcpa_use_compensated_belief").as_bool();
+        RCLCPP_INFO(node->get_logger(), "AMAC Recovery mode=%s compensated_belief=%d",
+            recovery.c_str(), params.dcpa_use_compensated_belief);
         params.joint_return_enabled = node->get_parameter("amac_joint_return_enabled").as_bool();
         params.dependency_return_enabled =
             node->get_parameter("amac_dependency_return_enabled").as_bool();
@@ -483,6 +497,13 @@ int main(int argc, char * argv[])
         std::weak_ptr<
             collision_avoidance::communication::DistributedManeuverSelectionRuntime>
             weak_runtime = maneuver_selection_runtime;
+        if (params.dcpa_use_odometry) {
+            formation->setDcpaOdometryCallback([weak_runtime](const auto & sample) {
+                if (const auto runtime = weak_runtime.lock()) {
+                    static_cast<void>(runtime->pushDcpaOdometry(sample));
+                }
+            });
+        }
         formation->setManeuverActivationGateCallback(
             [weak_runtime](bool enabled) {
                 if (const auto runtime = weak_runtime.lock()) {

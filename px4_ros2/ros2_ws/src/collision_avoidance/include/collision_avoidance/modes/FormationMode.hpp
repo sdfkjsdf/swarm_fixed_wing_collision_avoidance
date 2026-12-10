@@ -94,6 +94,13 @@ public:
         m_maneuver_activation_gate_callback_mt = std::move(callback);
     }
 
+    using DcpaOdometryCallback = std::function<void(
+        const collision_avoidance::selection::DcpaOdometrySample &)>;
+    void setDcpaOdometryCallback(DcpaOdometryCallback callback)
+    {
+        m_dcpa_odometry_callback_mt = std::move(callback);
+    }
+
     void setNominalSetpointCallback(
         std::function<void(
             const collision_avoidance::selection::
@@ -225,6 +232,7 @@ private:
         m_maneuver_decision_mt{};
     bool m_has_maneuver_decision_mt{false};
     bool m_collision_avoidance_shadow_only_mt{true};
+    DcpaOdometryCallback m_dcpa_odometry_callback_mt;
     std::function<void(bool)> m_maneuver_activation_gate_callback_mt;
     std::function<void(
         const collision_avoidance::selection::

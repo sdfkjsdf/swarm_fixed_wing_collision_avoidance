@@ -15,6 +15,7 @@ enum class ManeuverDeactivationReason : std::uint8_t
     // Value 1 belonged to the removed CPA termination rule in older bags.
     CoordinatedNominalReturnSafe = 2,
     CpaAndTransitionSafe = 3,
+    OwnshipReturnClear = 4,
 };
 
 struct ManeuverActivationSample
@@ -43,6 +44,7 @@ struct ManeuverActivationSample
     // Permission from the selected return policy. A local CPA guard
     // must restart its dwell if the active command changes.
     bool cpa_guard{false};
+    bool ownship_return{false};
     bool allow_deactivation{false};
 };
 

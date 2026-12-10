@@ -15,9 +15,12 @@ uint64 nominal_setpoint_timestamp_us
 float32 nominal_ground_speed_command_mps
 float32 nominal_altitude_command_m
 float32 nominal_lateral_acceleration_mps2
-# Only the optional guarded CPA policy sets this flag. A clear CPA alone
-# does not release the command. Reason 3 means CPA and transition passed.
+# Default AMAC stage 1. All affected pairs clear their original activation
+# distance at future CPA. This alone does not hand control back to guidance.
+# The optional guarded CPA policy reports its own geometry check here.
 bool cpa_clear
+# During default AMAC avoidance, these describe ownship return and
+# reactivation checks. The optional joint policy provides its own votes.
 bool post_release_evaluated
 bool post_release_safe
 float32 post_release_minimum_ad_m
@@ -66,6 +69,7 @@ uint64 activation_timestamp_us
 # First local AD trigger in this execution episode; zero for peer-only
 # participation. Held across heartbeats/selection epochs and retained on end.
 uint64 local_activation_request_timestamp_us
+# 0 none, 2 coordinated return, 3 guarded CPA, 4 individual nominal return.
 uint8 deactivation_reason
 bool coordination_qualified
 bool new_best_accepted
@@ -88,3 +92,9 @@ bool v4_shadow_evaluated
 uint8 v4_shadow_status
 uint8 v4_candidate_status
 uint8 v4_candidate_count
+
+# Recovery is a submode of the coordinated override. Its continuous command
+# is independent of the discrete candidate ID retained for emergency fallback.
+bool recovery_active
+uint64 recovery_timestamp_us
+float32[4] recovery_input

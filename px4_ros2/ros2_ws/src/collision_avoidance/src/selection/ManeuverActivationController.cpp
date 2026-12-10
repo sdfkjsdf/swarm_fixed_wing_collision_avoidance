@@ -37,7 +37,8 @@ ManeuverActivationStatus ManeuverActivationController::update(
             m_status.just_deactivated = true;
             m_status.deactivation_reason =
                 sample.cpa_guard ? ManeuverDeactivationReason::CpaAndTransitionSafe
-                                 : ManeuverDeactivationReason::CoordinatedNominalReturnSafe;
+                : sample.ownship_return ? ManeuverDeactivationReason::OwnshipReturnClear
+                : ManeuverDeactivationReason::CoordinatedNominalReturnSafe;
         }
         return m_status;
     }
