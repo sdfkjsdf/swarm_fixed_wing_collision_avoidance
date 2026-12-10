@@ -16,9 +16,12 @@ uint64 nominal_setpoint_timestamp_us
 float32 nominal_ground_speed_command_mps
 float32 nominal_altitude_command_m
 float32 nominal_lateral_acceleration_mps2
-# Reserved false for compatibility with recorded CDR layouts. CPA is no
-# longer evaluated; deactivation_reason=2 identifies nominal-return release.
+# Default AMAC stage 1. All affected pairs clear their original activation
+# distance at future CPA. This alone does not hand control back to guidance.
+# The optional guarded CPA policy reports its own geometry check here.
 bool cpa_clear
+# During default AMAC avoidance, these describe ownship return and
+# reactivation checks. The optional joint policy provides its own votes.
 bool post_release_evaluated
 bool post_release_safe
 float32 post_release_minimum_ad_m
@@ -67,6 +70,7 @@ uint64 activation_timestamp_us
 # First local AD trigger in this execution episode; zero for peer-only
 # participation. Held across heartbeats/selection epochs and retained on end.
 uint64 local_activation_request_timestamp_us
+# 0 none, 2 coordinated return, 3 guarded CPA, 4 individual nominal return.
 uint8 deactivation_reason
 bool coordination_qualified
 bool new_best_accepted

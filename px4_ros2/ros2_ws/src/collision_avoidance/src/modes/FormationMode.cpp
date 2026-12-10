@@ -51,6 +51,12 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
             "/common/px4_" + std::to_string(n) + "/trans_vehicle_odometry",
             qos,
             [this, n](const VehicleOdometry::UniquePtr msg) {
+                if (m_dcpa_odometry_callback_mt) {
+                    m_dcpa_odometry_callback_mt({n, msg->timestamp_sample, msg->position,
+                        msg->velocity, msg->reset_counter,
+                        msg->pose_frame == VehicleOdometry::POSE_FRAME_NED
+                            && msg->velocity_frame == VehicleOdometry::VELOCITY_FRAME_NED});
+                }
                 const auto sample = msg->timestamp_sample ? msg->timestamp_sample : msg->timestamp;
                 if (!sample || msg->pose_frame != VehicleOdometry::POSE_FRAME_NED
                     || msg->velocity_frame != VehicleOdometry::VELOCITY_FRAME_NED) return;
@@ -375,6 +381,7 @@ void FormationMode::onActivate()
     /* main thread 의 hold-last 상태 초기화 — 새 활성화 사이클에서는 처음부터 다시 */
     m_has_last_output_mt = false;
     m_last_output_mt = collision_avoidance::types::FwSetpoint{};
+    m_output_sample_us_mt = 0;
     m_has_maneuver_decision_mt = false;
     if (m_maneuver_activation_gate_callback_mt) {
         m_maneuver_activation_gate_callback_mt(true);
@@ -448,11 +455,11 @@ void FormationMode::updateSetpoint(float /*dt_s*/)
         m_cruise_altitude_amsl);
 
     /* (1) rt_thread 가 push 한 최신 setpoint pop */
-    std::optional<collision_avoidance::types::FwSetpoint> maybe_out =
-        m_output_queue_rt2mt.try_pop();
+    const auto maybe_out = m_output_queue_rt2mt.try_pop();
 
     if (maybe_out.has_value()) {
-        m_last_output_mt     = maybe_out.value();
+        m_last_output_mt = maybe_out->command;
+        m_output_sample_us_mt = maybe_out->sample_us;
         m_has_last_output_mt = true;
     } else if (m_has_last_output_mt) {
         /* (2) queue 비었지만 이전에 한 번이라도 받아본 적 있음 → hold last (ZOH) */
@@ -463,7 +470,10 @@ void FormationMode::updateSetpoint(float /*dt_s*/)
     if (m_nominal_setpoint_callback_mt) {
         collision_avoidance::selection::
             ManeuverSelectionNominalSetpointSnapshot snapshot;
-        snapshot.timestamp_us = m_latest_self_state_timestamp_us_mt;
+        // A queued or held target belongs to the state used by guidance.
+        // New odometry at delivery must not re-date an older command.
+        snapshot.timestamp_us = m_sitl_lockstep_mt
+            ? m_output_sample_us_mt : m_latest_self_state_timestamp_us_mt;
         snapshot.valid = m_has_last_output_mt
             && !m_last_output_mt.is_fallback
             && snapshot.timestamp_us > 0;
@@ -814,7 +824,9 @@ void FormationMode::rt_loop()
 
 
         /* (4) output_queue 로 push */
-        m_output_queue_rt2mt.try_push(out);
+        const auto sample_us = static_cast<std::uint64_t>(
+            std::llround(snapshot.agents[self_idx].timestamp * 1.e6));
+        m_output_queue_rt2mt.try_push({out, sample_us});
 
         if (!first_push_done) {
             first_push_done = true;

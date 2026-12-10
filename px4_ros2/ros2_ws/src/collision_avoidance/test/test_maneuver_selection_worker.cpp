@@ -362,6 +362,9 @@ cs::ManeuverSelectionPeerDecision peerDecision(
     const cs::ManeuverSelectionDecision & decision)
 {
     cs::ManeuverSelectionPeerDecision peer;
+    peer.recovery_active = decision.recovery_active;
+    peer.recovery_timestamp_us = decision.recovery_timestamp_us;
+    peer.recovery_input = decision.ownship_input;
     peer.vehicle_id = decision.vehicle_id;
     peer.selection_timestamp_us = decision.selection_timestamp_us;
     peer.local_selection_epoch = decision.local_selection_epoch;
@@ -1412,6 +1415,26 @@ TEST(ManeuverSelectionWorker, ImplementsTwentyAndFourHertzCadenceWithoutSleeps)
     }
 }
 
+TEST(ManeuverSelectionWorker, LockstepUsesSensorTimeEvenWhenHostRunsAhead)
+{
+    auto p = params();
+    p.exhaustive_test_mode = true;
+    p.sitl_lockstep = true;
+    cs::ManeuverSelectionWorker worker(p);
+    constexpr std::uint64_t start = 1'000'000;
+    ASSERT_TRUE(worker.pushPublishedSetpoint(publishedInput(start, 3.0)));
+    const auto first = pushBeliefAndProcess(worker, beliefSnapshot(start, 0, 0, 20, 0));
+    EXPECT_EQ(first.selection_epoch, 4U);
+    EXPECT_FALSE(worker.processPendingForTest(280'000));
+    EXPECT_FALSE(worker.tryPopOutput());
+    const auto next = pushBeliefAndProcess(worker, beliefSnapshot(start + 50'000, 1, 0, 20, 0));
+    EXPECT_EQ(next.selection_epoch, first.selection_epoch);
+    ASSERT_EQ(next.intent_packet_count, 7U);
+    for (const auto & packet : next.intent_packets) {
+        EXPECT_EQ(packet.source_timestamp_us, start + 50'000);
+    }
+}
+
 TEST(ManeuverSelectionWorker, TimerRefreshesSevenCandidatesWithoutAnotherBelief)
 {
     auto p = params();
@@ -2397,7 +2420,7 @@ TEST(ManeuverSelectionWorker, MonitorsActivationBetweenSelectionEvents)
     EXPECT_EQ(second_output.decision.local_selection_epoch, selected_epoch);
 }
 
-static void verifyCoordinatedNominalReturn(int peer_gate, bool formation_profile = false)
+static void verifyOwnshipReturnWithoutFleetVote(int peer_gate, bool formation_profile = false)
 {
     auto first_params = params();
     auto second_params = params(1);
@@ -2468,16 +2491,11 @@ static void verifyCoordinatedNominalReturn(int peer_gate, bool formation_profile
             nominalSnapshot(timestamp_us)));
         auto second_peer = peerDecision(second_output.decision);
         auto first_peer = peerDecision(first_output.decision);
-        // Nominal post-release safety is timestamped independently of the
-        // avoidance candidate-selection epoch. A component topology change may
-        // advance the two selected epochs at different instants, so that
-        // unrelated epoch must not deadlock an otherwise coordinated release.
+        // Corrupt only the fleet vote. Valid commands and state must
+        // suffice even if these epochs diverge or no vote ever arrives.
         second_peer.local_selection_epoch += 100U;
         first_peer.local_selection_epoch += 200U;
-        // Keep the nominal commands and trajectories valid while rejecting
-        // only the independent peer release acknowledgement.
-        const std::size_t last_blocked_step = peer_gate >= 5 ? 3U : 1U;
-        if (peer_gate != 0 && step <= last_blocked_step) {
+        if (peer_gate != 0) {
             for (auto * report : {&first_peer, &second_peer}) {
                 report->post_release_evaluated = peer_gate != 3;
                 report->post_release_safe = peer_gate != 1;
@@ -2506,17 +2524,13 @@ static void verifyCoordinatedNominalReturn(int peer_gate, bool formation_profile
                 0.0, 20.0, 0.0));
         ASSERT_TRUE(first_output.has_decision);
         ASSERT_TRUE(second_output.has_decision);
-        if (peer_gate != 0 && step == last_blocked_step) {
-            EXPECT_TRUE(first_output.decision.post_release_safe);
-            EXPECT_TRUE(second_output.decision.post_release_safe);
-            EXPECT_TRUE(first_output.decision.activation_requested);
-            EXPECT_TRUE(second_output.decision.activation_requested);
-            EXPECT_FALSE(first_output.decision.post_release_peer_confirmed);
-            EXPECT_FALSE(second_output.decision.post_release_peer_confirmed);
-        }
-        if (formation_profile && step <= last_blocked_step + 5U) {
-            // At 50 ms per update, the first five good samples only
-            // span 200 ms. Permission at a single instant cannot release.
+        EXPECT_FALSE(first_output.decision.post_release_peer_confirmed);
+        EXPECT_FALSE(second_output.decision.post_release_peer_confirmed);
+        // Step 0 only has pre-activation peer state. The first fresh peer
+        // vectors arrive on step 1, which starts the configured dwell.
+        EXPECT_EQ(first_output.decision.cpa_clear, step >= 1U);
+        EXPECT_EQ(second_output.decision.cpa_clear, step >= 1U);
+        if (step < (formation_profile ? 6U : 1U)) {
             EXPECT_TRUE(first_output.decision.activation_requested);
             EXPECT_TRUE(second_output.decision.activation_requested);
         }
@@ -2527,7 +2541,7 @@ static void verifyCoordinatedNominalReturn(int peer_gate, bool formation_profile
             || second_output.decision.activation_just_ended;
         if (!first_output.decision.activation_requested
             && !second_output.decision.activation_requested) {
-            EXPECT_TRUE(peer_gate == 0 || step > last_blocked_step);
+            EXPECT_EQ(step, formation_profile ? 6U : 1U);
             break;
         }
     }
@@ -2542,22 +2556,22 @@ static void verifyCoordinatedNominalReturn(int peer_gate, bool formation_profile
     EXPECT_FALSE(second_output.decision.activation_requested);
     EXPECT_EQ(
         first_output.decision.deactivation_reason,
-        cs::ManeuverDeactivationReason::CoordinatedNominalReturnSafe);
+        cs::ManeuverDeactivationReason::OwnshipReturnClear);
     EXPECT_EQ(
         second_output.decision.deactivation_reason,
-        cs::ManeuverDeactivationReason::CoordinatedNominalReturnSafe);
+        cs::ManeuverDeactivationReason::OwnshipReturnClear);
 }
 
-TEST(ManeuverSelectionWorker, FormationDwellStartsAfterPeerConfirmation)
+TEST(ManeuverSelectionWorker, FormationDwellNeedsLocalClearanceWithoutPeerVotes)
 {
-    verifyCoordinatedNominalReturn(1, true);
+    verifyOwnshipReturnWithoutFleetVote(1, true);
 }
 
-TEST(ManeuverSelectionWorker, DeactivatesOnlyAfterCoordinatedNominalReturnIsSafe)
+TEST(ManeuverSelectionWorker, OwnshipReturnIgnoresFleetVoteAndItsTimestamp)
 {
     for (int peer_gate = 0; peer_gate < 7; ++peer_gate) {
         SCOPED_TRACE(peer_gate);
-        verifyCoordinatedNominalReturn(peer_gate);
+        verifyOwnshipReturnWithoutFleetVote(peer_gate);
     }
 }
 
@@ -2676,10 +2690,355 @@ TEST(ManeuverSelectionWorker, UnifiedReturnChecksMixedExecutionAndRefreshesPeerV
         own = pushBeliefAndProcess(*local, beliefSnapshot(stamp, 0, 0, 20, 0));
         ASSERT_TRUE(own.has_decision);
         ASSERT_TRUE(own.decision.post_release_evaluated);
-        EXPECT_EQ(own.decision.post_release_safe, step != 0);
+        EXPECT_EQ(own.decision.post_release_safe, step == 2);
         EXPECT_EQ(own.decision.activation_requested, step != 2);
-        EXPECT_EQ(own.decision.post_release_peer_confirmed, step == 2);
+        EXPECT_FALSE(own.decision.post_release_peer_confirmed);
         EXPECT_EQ(own.decision.activation_just_ended, step == 2);
+    }
+}
+
+static void compareDcpaInput(bool odometry, bool converging,
+                             cs::ManeuverSelectionWorkerOutput & result)
+{
+    auto p = params();
+    p.dcpa_use_odometry = odometry;
+    p.dcpa_use_compensated_belief = !odometry;
+    auto local = std::make_unique<cs::ManeuverSelectionWorker>(p);
+    auto peer = std::make_unique<cs::ManeuverSelectionWorker>(params(1));
+    constexpr std::uint64_t start = 6'500'000;
+    ASSERT_TRUE(local->pushPublishedSetpoint(publishedInput(start, 0)));
+    ASSERT_TRUE(peer->pushPublishedSetpoint(publishedInput(start, 0)));
+    cs::ManeuverSelectionWorkerOutput own, other;
+    for (std::uint64_t offset = 0; offset <= 250'000; offset += 50'000) {
+        const auto stamp = start + offset;
+        ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(stamp)));
+        ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(stamp)));
+        own = pushBeliefAndProcess(*local, beliefSnapshot(stamp, -5, 0, 20, 0));
+        other = pushBeliefAndProcess(*peer, beliefSnapshot(stamp, 5, 0, -20, 0));
+        exchangePackets(*local, *peer, own, other);
+    }
+    const auto commits = confirmTwoAircraftProposal(*local, *peer, own, other);
+    ASSERT_TRUE(commits[0].decision.activation_requested);
+    EXPECT_FALSE(commits[0].decision.cpa_clear);
+
+
+    const auto stamp = start + 300'000;
+    other = pushBeliefAndProcess(*peer, beliefSnapshot(stamp, 300, 0, 20, 0));
+    for (std::size_t k = 0; k < other.intent_packet_count; ++k)
+        ASSERT_TRUE(local->pushRemoteIntent(1, other.intent_packets[k]));
+    auto report = peerDecision(commits[1].decision);
+    report.activation_requested = report.command_execution_requested = false;
+    report.nominal_setpoint_timestamp_us = stamp;
+    ASSERT_TRUE(local->pushRemoteDecision(1, report));
+    ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(stamp)));
+    if (odometry) {
+        ASSERT_TRUE(local->pushDcpaOdometry({0, stamp, {25,30,-100}, {20,0,0}, 0, true}));
+        ASSERT_TRUE(local->pushDcpaOdometry({1, stamp, {125,30,-100},
+                                            {converging ? -20.F : 20.F,0,0}, 0, true}));
+    }
+    auto state = beliefSnapshot(stamp, -3.04F, 0, 20, 0);
+    state.timestamp_sample_us -= 152'000;
+    result = pushBeliefAndProcess(*local, state);
+    ASSERT_TRUE(result.has_decision);
+    ASSERT_TRUE(result.decision.post_release_safe);
+    EXPECT_EQ(result.decision.cpa_clear, odometry && !converging);
+    EXPECT_EQ(result.decision.activation_just_ended, odometry && !converging);
+}
+
+TEST(ManeuverSelectionWorker, OdometryChangesOnlyStageOneAndLeavesBeliefForecastIntact)
+{
+    cs::ManeuverSelectionWorkerOutput previous, approaching, parallel;
+    compareDcpaInput(false, false, previous);
+    compareDcpaInput(true, true, approaching);
+    compareDcpaInput(true, false, parallel);
+    ASSERT_GT(previous.intent_packet_count, 0U);
+    for (const auto * current : {&approaching, &parallel}) {
+        ASSERT_EQ(previous.intent_packet_count, current->intent_packet_count);
+        for (std::size_t i = 0; i < previous.intent_packet_count; ++i) {
+            EXPECT_EQ(previous.intent_packets[i].initial_state, current->intent_packets[i].initial_state);
+            EXPECT_EQ(previous.intent_packets[i].initial_covariance, current->intent_packets[i].initial_covariance);
+        }
+        EXPECT_DOUBLE_EQ(previous.decision.ad_m, current->decision.ad_m);
+        EXPECT_DOUBLE_EQ(previous.decision.masd_m, current->decision.masd_m);
+        EXPECT_DOUBLE_EQ(previous.decision.post_release_minimum_ad_m,
+                         current->decision.post_release_minimum_ad_m);
+    }
+}
+
+TEST(ManeuverSelectionWorker, DcpaAndNominalReturnAreIndependent)
+{
+    auto local = std::make_unique<cs::ManeuverSelectionWorker>(params());
+    auto peer = std::make_unique<cs::ManeuverSelectionWorker>(params(1));
+    constexpr std::uint64_t start = 6'500'000;
+    ASSERT_TRUE(local->pushPublishedSetpoint(publishedInput(start, 0)));
+    ASSERT_TRUE(peer->pushPublishedSetpoint(publishedInput(start, 0)));
+    cs::ManeuverSelectionWorkerOutput own, other;
+    for (std::uint64_t offset = 0; offset <= 250'000; offset += 50'000) {
+        const auto stamp = start + offset;
+        ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(stamp)));
+        ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(stamp)));
+        own = pushBeliefAndProcess(*local, beliefSnapshot(stamp, -5, 0, 20, 0));
+        other = pushBeliefAndProcess(*peer, beliefSnapshot(stamp, 5, 0, -20, 0));
+        exchangePackets(*local, *peer, own, other);
+    }
+    const auto commits = confirmTwoAircraftProposal(*local, *peer, own, other);
+    ASSERT_TRUE(commits[0].decision.activation_requested);
+    EXPECT_FALSE(commits[0].decision.cpa_clear);
+
+    // 0: head-on encounter beyond the nominal horizon. 1: opening with no
+    // usable guidance. 2: approaching again. 3: both checks finally pass.
+    for (int step = 0; step < 4; ++step) {
+        SCOPED_TRACE(step);
+        const auto stamp = start + 300'000 + step * 50'000;
+        const bool opening = step == 1 || step == 3;
+        other = pushBeliefAndProcess(*peer,
+            beliefSnapshot(stamp, 300, 0, opening ? 20 : -20, 0));
+        for (std::size_t k = 0; k < other.intent_packet_count; ++k) {
+            ASSERT_TRUE(local->pushRemoteIntent(1, other.intent_packets[k]));
+        }
+        auto report = peerDecision(commits[1].decision);
+        report.activation_requested = report.command_execution_requested = false;
+        report.nominal_setpoint_timestamp_us = stamp;
+        ASSERT_TRUE(local->pushRemoteDecision(1, report));
+        auto guidance = nominalSnapshot(stamp);
+        guidance.valid = step != 1;
+        ASSERT_TRUE(local->pushNominalSetpoint(guidance));
+        own = pushBeliefAndProcess(*local, beliefSnapshot(stamp, 0, 0, 20, 0));
+        ASSERT_TRUE(own.has_decision);
+        EXPECT_EQ(own.decision.cpa_clear, opening);
+        EXPECT_EQ(own.decision.post_release_safe, step != 1);
+        EXPECT_EQ(own.decision.command_execution_requested, step != 3);
+        EXPECT_EQ(own.decision.activation_just_ended, step == 3);
+    }
+}
+
+TEST(ManeuverSelectionWorker, RecoveryCommitUsesLocalElapsedTimeAndRejectsFutureNominal)
+{
+    for (const auto offset : {8'000ULL, 12'001ULL}) {
+        auto p0 = params(0);
+        auto p1 = params(1);
+        p0.exhaustive_test_mode = p1.exhaustive_test_mode = true;
+        p0.evaluator_params.full_horizon_ad_enabled = true;
+        p1.evaluator_params.full_horizon_ad_enabled = true;
+        p0.recovery_mode = cs::RecoveryMode::RollDamping;
+        auto local = std::make_unique<cs::ManeuverSelectionWorker>(p0);
+        auto peer = std::make_unique<cs::ManeuverSelectionWorker>(p1);
+        constexpr std::uint64_t start = 6'500'000;
+        constexpr auto frame = start + 250'000;
+        cs::ManeuverSelectionWorkerOutput own, other;
+        for (auto t = start; t <= frame; t += 50'000) {
+            ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(t)));
+            ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(t)));
+            own = pushGraphBeliefAndProcess(*local, beliefSnapshot(t, -5, 0, 20, 0));
+            other = pushGraphBeliefAndProcess(*peer, beliefSnapshot(t, 5, 0, -20, 0));
+            exchangePackets(*local, *peer, own, other);
+        }
+        ASSERT_TRUE(own.decision.proposal_valid);
+        ASSERT_TRUE(other.decision.proposal_valid);
+        ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(frame + offset)));
+        ASSERT_TRUE(local->pushRemoteDecision(1, peerDecision(other.decision)));
+        ASSERT_TRUE(local->processPendingForTest(12'000));
+        const auto output = local->tryPopOutput();
+        ASSERT_TRUE(output && output->has_decision);
+        EXPECT_EQ(output->generated_timestamp_us, frame + 12'000);
+        EXPECT_EQ(output->decision.recovery_timestamp_us, frame + 12'000);
+        EXPECT_EQ(output->decision.nominal_setpoint_available, offset <= 12'000);
+        EXPECT_FALSE(output->decision.recovery_active);
+        // Off-cycle confirmation must not move the next trajectory deadline.
+        const auto next = pushGraphBeliefAndProcess(*local,
+            beliefSnapshot(frame + 50'000, -4, 0, 20, 0));
+        EXPECT_GT(next.intent_packet_count, 0U);
+    }
+}
+
+enum class RecoveryGap { None, FutureTarget, MissingTarget, MissingPeer, StaleReport, UnsafeHold };
+
+static void exerciseRecovery(cs::RecoveryMode mode, bool delayed = false,
+                             bool compensate = false, bool retry = false,
+                             RecoveryGap gap = RecoveryGap::None)
+{
+    auto p0 = params(0);
+    auto p1 = params(1);
+    p0.exhaustive_test_mode = p1.exhaustive_test_mode = true;
+    p0.evaluator_params.full_horizon_ad_enabled = p1.evaluator_params.full_horizon_ad_enabled = true;
+    p0.recovery_mode = mode;
+    p0.dcpa_use_compensated_belief = compensate;
+    p0.release_margin_m = 1.0;
+    auto local = std::make_unique<cs::ManeuverSelectionWorker>(p0);
+    auto peer = std::make_unique<cs::ManeuverSelectionWorker>(p1);
+    constexpr std::uint64_t start = 6'500'000;
+    ASSERT_TRUE(local->pushPublishedSetpoint(publishedInput(start, 0)));
+    ASSERT_TRUE(peer->pushPublishedSetpoint(publishedInput(start, 0)));
+    cs::ManeuverSelectionWorkerOutput own, other;
+    for (std::uint64_t offset = 0; offset <= 250'000; offset += 50'000) {
+        ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(start + offset)));
+        ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(start + offset)));
+        own = pushBeliefAndProcess(*local,
+            beliefSnapshot(start + offset, -5, 0, 20, 0));
+        other = pushBeliefAndProcess(*peer,
+            beliefSnapshot(start + offset, 5, 0, -20, 0));
+        exchangePackets(*local, *peer, own, other);
+    }
+    const auto commits = confirmTwoAircraftProposal(*local, *peer, own, other);
+    ASSERT_TRUE(commits[0].decision.activation_requested);
+
+    // A parallel peer lies on the nominal four-second turn. Straightening
+    // from the opposite emergency turn remains clear. Drop the peer status
+    // on the next tick, then move the peer away for a nominal handoff.
+    ce::TrajectoryPredict predictor(p0.predictor_params);
+    const auto candidates = ce::makeLevelTurnCandidateTable(
+        p0.ground_speed_command_mps, 100.0, p0.gravity_mps2);
+    ASSERT_NE(candidates.find(0), nullptr);
+    std::array<ce::PredictState, 41> turn{};
+    predictor.predict(ce::PredictState{0, 0, 100, 20, 0, 0, 0},
+        *candidates.find(0), 0.1, turn);
+    const auto emergency = commits[0].decision.ownship_input;
+    // With a 152 ms EKF fusion delay, the first three observations still
+    // predate the trigger. The published state is current throughout.
+    const int extra = delayed ? 3 : 0;
+    // The retry fixture keeps nominal guidance unsafe for two more
+    // frames. The first passing check after an abort cannot re-enter.
+    const int handoff = retry || gap == RecoveryGap::MissingTarget ? 4 : 2;
+    float first_recovery = 0.F;
+    for (int step = -extra; step <= handoff; ++step) {
+        SCOPED_TRACE(step);
+        const auto stamp = start + 300'000 + (step + extra) * 50'000;
+        ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(stamp)));
+        const bool unsafe = gap == RecoveryGap::UnsafeHold && step == 1;
+        other = pushBeliefAndProcess(*peer, beliefSnapshot(stamp,
+            unsafe ? 1. : step == handoff ? 500. : turn.back().p_n - 80.,
+            unsafe ? 0. : turn.back().p_e, 20, 0));
+        for (std::size_t k = 0; k < other.intent_packet_count; ++k)
+            ASSERT_TRUE(local->pushRemoteIntent(1, other.intent_packets[k]));
+        auto report = peerDecision(commits[1].decision);
+        report.activation_requested = report.command_execution_requested = false;
+        report.nominal_setpoint_timestamp_us = stamp;
+        const bool stale = step == 1 && (gap == RecoveryGap::None || gap == RecoveryGap::StaleReport);
+        report.recovery_timestamp_us = stale ? stamp - 100'001 : stamp;
+        if (step == 1 && gap == RecoveryGap::MissingPeer) report.nominal_setpoint_available = false;
+        ASSERT_TRUE(local->pushRemoteDecision(1, report));
+        auto target = nominalSnapshot(stamp, 20, candidates.find(0)->a_lat_cmd);
+        if (step > 0 && step < handoff && gap != RecoveryGap::None) {
+            if (gap == RecoveryGap::FutureTarget) target.timestamp_us += 1'275;
+            else target.valid = false;
+        }
+        ASSERT_TRUE(local->pushNominalSetpoint(target));
+        auto state = beliefSnapshot(stamp, delayed ? -3.04F : 0.F, 0, 20, 0);
+        if (delayed) state.timestamp_sample_us -= 152'000;
+        own = pushBeliefAndProcess(*local, state);
+        ASSERT_TRUE(own.has_decision);
+        const auto & decision = own.decision;
+        if (step == 0) first_recovery = decision.ownship_input.a_lat_cmd;
+        if (step > 0 && step < handoff && gap != RecoveryGap::None) {
+            const bool hold = (gap == RecoveryGap::FutureTarget || gap == RecoveryGap::MissingTarget)
+                && step <= 2;
+            EXPECT_TRUE(decision.command_execution_requested);
+            EXPECT_FALSE(decision.post_release_evaluated);
+            EXPECT_FALSE(decision.post_release_safe);
+            EXPECT_EQ(decision.recovery_active, hold);
+            EXPECT_FLOAT_EQ(decision.ownship_input.a_lat_cmd, hold ? first_recovery : emergency.a_lat_cmd);
+            EXPECT_STREQ(own.recovery_trace.event, hold ? "hold" : "fallback");
+            if (hold) EXPECT_STREQ(own.recovery_trace.reason, "return_unavailable");
+            if (gap == RecoveryGap::StaleReport) EXPECT_STREQ(own.recovery_trace.reason, "stale_report");
+            if (gap == RecoveryGap::MissingTarget && step == 3)
+                EXPECT_STREQ(own.recovery_trace.reason, "hold_unavailable");
+            continue;
+        }
+        const bool clear = step >= 0 && (!delayed || compensate);
+        EXPECT_EQ(decision.cpa_clear, clear);
+        EXPECT_EQ(decision.post_release_safe, step == handoff);
+        EXPECT_EQ(decision.command_execution_requested, !clear || step != handoff);
+        EXPECT_EQ(decision.activation_just_ended, clear && step == handoff);
+        EXPECT_EQ(decision.recovery_active, clear && (step == 0 || (retry && step == 3))
+            && mode != cs::RecoveryMode::Disabled);
+        if (decision.recovery_active) {
+            EXPECT_LT(std::abs(decision.ownship_input.a_lat_cmd), std::abs(emergency.a_lat_cmd));
+        } else if (step != handoff) {
+            EXPECT_FLOAT_EQ(decision.ownship_input.a_lat_cmd, emergency.a_lat_cmd);
+        }
+    }
+}
+
+TEST(ManeuverSelectionWorker, MissingReturnTargetOnlyPermitsFreshlyCertifiedBoundedHold)
+{
+    for (const auto gap : {RecoveryGap::FutureTarget, RecoveryGap::MissingTarget,
+                           RecoveryGap::MissingPeer, RecoveryGap::StaleReport, RecoveryGap::UnsafeHold}) {
+        SCOPED_TRACE(static_cast<int>(gap));
+        exerciseRecovery(cs::RecoveryMode::NominalStep, false, false, false, gap);
+    }
+}
+
+TEST(ManeuverSelectionWorker, RetryWaitsForASecondCertifiedRecoveryCommand)
+{
+    exerciseRecovery(cs::RecoveryMode::RollDamping, false, false, true);
+    exerciseRecovery(cs::RecoveryMode::NearestAlignment, false, false, true);
+    exerciseRecovery(cs::RecoveryMode::NominalStep, false, false, true);
+}
+
+TEST(ManeuverSelectionWorker, RecoveryRequiresFreshPeerAndRetainsEmergencyFallback)
+{
+    for (auto mode : {cs::RecoveryMode::Disabled, cs::RecoveryMode::RollDamping,
+                      cs::RecoveryMode::NearestAlignment, cs::RecoveryMode::NominalStep}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        exerciseRecovery(mode);
+        exerciseRecovery(mode, true);
+        exerciseRecovery(mode, true, true);
+    }
+}
+
+TEST(ManeuverSelectionWorker, NominalStepWouldRetriggerEmergencyAvoidance)
+{
+    auto p0 = params(0);
+    auto p1 = params(1);
+    p0.exhaustive_test_mode = p1.exhaustive_test_mode = true;
+    p0.evaluator_params.full_horizon_ad_enabled = p1.evaluator_params.full_horizon_ad_enabled = true;
+    p0.release_margin_m = 1.0;
+    auto local = std::make_unique<cs::ManeuverSelectionWorker>(p0);
+    auto peer = std::make_unique<cs::ManeuverSelectionWorker>(p1);
+    constexpr std::uint64_t start = 6'500'000;
+    ASSERT_TRUE(local->pushPublishedSetpoint(publishedInput(start, 0)));
+    ASSERT_TRUE(peer->pushPublishedSetpoint(publishedInput(start, 0)));
+    cs::ManeuverSelectionWorkerOutput own, other;
+    for (std::uint64_t offset = 0; offset <= 250'000; offset += 50'000) {
+        ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(start + offset)));
+        ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(start + offset)));
+        own = pushBeliefAndProcess(*local,
+            beliefSnapshot(start + offset, -5, 0, 20, 0));
+        other = pushBeliefAndProcess(*peer,
+            beliefSnapshot(start + offset, 5, 0, -20, 0));
+        exchangePackets(*local, *peer, own, other);
+    }
+    const auto commits = confirmTwoAircraftProposal(*local, *peer, own, other);
+    ASSERT_TRUE(commits[0].decision.activation_requested);
+    const auto ids = commits[0].decision.selected_candidate_ids;
+
+
+    // Crossing tracks. Both the nominal trajectory and the current selected
+    // pair clear 1 m. After 50 ms of straight flight the selected pair crosses
+    // the emergency boundary. Moving the peer away restores local clearance.
+    ASSERT_EQ(ids[0], 6U);
+    ASSERT_EQ(ids[1], 6U);
+    for (int step = 0; step < 2; ++step) {
+        const auto stamp = start + 300'000 + step * 50'000;
+        ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(stamp)));
+        other = pushBeliefAndProcess(*peer,
+            beliefSnapshot(stamp, step ? 500 : 74, -44.6F, 0, 20));
+        for (std::size_t k = 0; k < other.intent_packet_count; ++k)
+            ASSERT_TRUE(local->pushRemoteIntent(1, other.intent_packets[k]));
+        auto report = peerDecision(commits[1].decision);
+        report.activation_requested = report.command_execution_requested = false;
+        report.nominal_setpoint_timestamp_us = stamp;
+        ASSERT_TRUE(local->pushRemoteDecision(1, report));
+        ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(stamp)));
+        own = pushBeliefAndProcess(*local, beliefSnapshot(stamp, 0, 0, 20, 0));
+        ASSERT_TRUE(own.has_decision);
+        ASSERT_TRUE(own.decision.post_release_evaluated);
+        EXPECT_EQ(own.decision.activation_requested, step == 0);
+        EXPECT_EQ(own.decision.activation_just_ended, step == 1);
+        if (step == 0) {
+            EXPECT_NEAR(own.decision.post_release_minimum_ad_m, -0.183, 0.03);
+            EXPECT_FALSE(own.decision.post_release_safe);
+        }
     }
 }
 
@@ -2784,8 +3143,8 @@ TEST(ManeuverSelectionWorker, ReleaseCannotEnterAnAlreadyTriggeredSelectedBest)
         EXPECT_EQ(own.decision.activation_just_ended, step == 1) << step;
         EXPECT_EQ(own.decision.activation_just_started, step == 3) << step;
         if (step == 0) {
-            EXPECT_TRUE(own.decision.post_release_safe);
-            EXPECT_TRUE(own.decision.post_release_peer_confirmed);
+            EXPECT_FALSE(own.decision.post_release_safe);
+            EXPECT_FALSE(own.decision.post_release_peer_confirmed);
         }
     }
 }
@@ -3201,6 +3560,71 @@ TEST(ManeuverSelectionWorker, StartsStopsAndKeepsInstancesIndependent)
     EXPECT_EQ(second_output->generated_timestamp_us, 8'000'000ULL);
     EXPECT_EQ(first.droppedInputCount(), 0U);
     EXPECT_EQ(second.droppedOutputCount(), 0U);
+}
+
+TEST(ManeuverSelectionWorker, UnrelatedConflictCannotHoldOwnshipButMissingCommandDoes)
+{
+    constexpr int count = 5;
+    constexpr std::uint64_t start = 9'000'000;
+    std::array<std::unique_ptr<cs::ManeuverSelectionWorker>, count> workers;
+    std::array<cs::ManeuverSelectionWorkerOutput, count> out{};
+    // 0 and 1 start in conflict. 2 and 3 remain only 5 m apart throughout.
+    const std::array<float, count> north{0, 5, 1000, 1005, 2000};
+    for (int i = 0; i < count; ++i) {
+        auto config = params(i, count);
+        config.evaluator_params.full_horizon_ad_enabled = true;
+        config.release_margin_m = 1.0;
+        workers[i] = std::make_unique<cs::ManeuverSelectionWorker>(config);
+        ASSERT_TRUE(workers[i]->pushPublishedSetpoint(publishedInput(start, 0)));
+    }
+    for (auto stamp : {start, start + 250'000}) {
+        for (int i = 0; i < count; ++i) {
+            ASSERT_TRUE(workers[i]->pushNominalSetpoint(nominalSnapshot(stamp)));
+            out[i] = pushBeliefAndProcess(*workers[i],
+                beliefSnapshot(stamp, north[i], 0, 20, 0));
+        }
+        if (stamp == start) {
+            for (int i = 0; i < count; ++i) {
+                for (int j = 0; j < count; ++j) {
+                    if (i == j) continue;
+                    for (std::size_t k = 0; k < out[j].intent_packet_count; ++k)
+                        ASSERT_TRUE(workers[i]->pushRemoteIntent(j, out[j].intent_packets[k]));
+                }
+                ASSERT_TRUE(workers[i]->processPendingForTest());
+            }
+        }
+    }
+    const auto commits = confirmAllAircraftProposals(workers, out);
+    ASSERT_TRUE(commits[0].decision.activation_requested);
+    ASSERT_TRUE(commits[2].decision.activation_requested);
+    for (int step = 0; step < 3; ++step) {
+        const auto stamp = start + 300'000 + step * 50'000;
+        // Step 0 lacks one nominal command. Step 1 restores the command
+        // but has no fresh state from the actual threat. Only its state
+        // needs refreshing on step 2, even with a separate conflict at 2–3.
+        if (step == 2) {
+            out[1] = pushBeliefAndProcess(*workers[1],
+                beliefSnapshot(stamp, north[1], 0, 20, 0));
+            for (std::size_t k = 0; k < out[1].intent_packet_count; ++k)
+                ASSERT_TRUE(workers[0]->pushRemoteIntent(1, out[1].intent_packets[k]));
+        }
+        for (int j = 1; j < count; ++j) {
+            auto report = peerDecision(commits[j].decision);
+            report.nominal_setpoint_available = j != 4 || step >= 1;
+            report.nominal_setpoint_timestamp_us = stamp;
+            report.post_release_safe = false;
+            ASSERT_TRUE(workers[0]->pushRemoteDecision(j, report));
+        }
+        ASSERT_TRUE(workers[0]->pushNominalSetpoint(nominalSnapshot(stamp)));
+        out[0] = pushBeliefAndProcess(*workers[0], beliefSnapshot(stamp, -500, 0, 20, 0));
+        const auto & decision = out[0].decision;
+        ASSERT_TRUE(out[0].has_decision);
+        EXPECT_EQ(decision.post_release_evaluated, step >= 1);
+        EXPECT_EQ(decision.cpa_clear, step == 2);
+        EXPECT_EQ(decision.activation_just_ended, step == 2);
+        EXPECT_EQ(decision.activation_requested, step < 2);
+        EXPECT_FALSE(decision.post_release_peer_confirmed);
+    }
 }
 
 TEST(ManeuverSelectionWorker, FiveAircraftWorkersSelectSameJointTuple)
@@ -4091,6 +4515,7 @@ TEST(ManeuverSelectionWorker, ComponentEpisodeSurvivesLocalCommitInEitherArrival
             ASSERT_FALSE(committed->decision.activation_requested);
         }
         heartbeat.activation_requested = true;
+        heartbeat.command_execution_requested = true;
         heartbeat.activation_just_started = false; // periodic status suffices
         heartbeat.activation_timestamp_us = start + 450'000;
         heartbeat.local_activation_request_timestamp_us = start + 450'000;
@@ -4107,6 +4532,13 @@ TEST(ManeuverSelectionWorker, ComponentEpisodeSurvivesLocalCommitInEitherArrival
             EXPECT_EQ(result.decision.local_selection_epoch, new_epoch);
             EXPECT_TRUE(result.decision.activation_requested);
         }
+        // A component request needs a subsequent observation of its
+        // originator, even when the receiver did not originate a local risk.
+        const auto observed = pushGraphBeliefAndProcess(*workers[0],
+            beliefSnapshot(start + 600'000, 0.0, 0.0, 20.0, 0.0));
+        ASSERT_GT(observed.intent_packet_count, 0U);
+        for (std::size_t k = 0; k < observed.intent_packet_count; ++k)
+            ASSERT_TRUE(workers[1]->pushRemoteIntent(0, observed.intent_packets[k]));
         heartbeat.post_release_evaluated = true;
         heartbeat.post_release_safe = true;
         heartbeat.post_release_evaluation_timestamp_us = start + 600'000;

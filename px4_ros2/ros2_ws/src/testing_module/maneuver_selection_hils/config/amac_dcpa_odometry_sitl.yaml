@@ -1,0 +1,14 @@
+# SITL only. Change the instantaneous stage-1 source, retaining Belief forecasts.
+"/**":
+  ros__parameters:
+    amac_full_horizon_ad_enabled: true
+    amac_release_margin_m: 1.0
+    amac_release_dwell_ms: 250
+    amac_active_switching_enabled: true
+    amac_active_switch_cost_margin: 0.01
+    amac_active_switch_minimum_ad_margin_m: 1.0
+    positive_margin_filter_enabled: false
+    formation_discrimination_enabled: false
+    flocking_desired_distance: 18.0
+    amac_recovery_mode: roll_damping
+    amac_dcpa_use_odometry: true

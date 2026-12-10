@@ -44,6 +44,10 @@ public:
     // Exports stage + MASD/graph observations only after the executor stops.
     void stopAndWriteStageTiming(std::ostream & out);
     void setActivationEnabled(bool enabled) noexcept;
+    bool pushDcpaOdometry(const selection::DcpaOdometrySample & sample) noexcept
+    {
+        return m_worker.pushDcpaOdometry(sample);
+    }
     bool pushNominalSetpoint(
         const selection::ManeuverSelectionNominalSetpointSnapshot & snapshot)
         noexcept;

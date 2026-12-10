@@ -1,0 +1,149 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <collision_avoidance/estimation/trajectory_prediction/PredictTypes.hpp>
+
+namespace collision_avoidance::selection
+{
+enum class RecoveryMode : std::uint8_t { Disabled, RollDamping, NearestAlignment, NominalStep };
+
+// An aborted recovery must earn re-entry with a new round of peer
+// execution reports. First entry, emergency fallback and normal release
+// are never delayed by this check.
+class RecoveryReentry
+{
+public:
+    void reject(bool was_recovering) noexcept
+    {
+        pending_ = pending_ || was_recovering;
+        first_clear_us_ = last_clear_us_ = 0;
+    }
+
+    bool allow(std::uint64_t now, std::uint64_t period,
+               std::uint64_t oldest_report) noexcept
+    {
+        if (!pending_) return true;
+        if (!first_clear_us_ || now < last_clear_us_ || now - last_clear_us_ > 2 * period) {
+            first_clear_us_ = now;
+        }
+        last_clear_us_ = now;
+        if (now - first_clear_us_ < period || oldest_report <= first_clear_us_) return false;
+        *this = {};
+        return true;
+    }
+
+private:
+    bool pending_{};
+    std::uint64_t first_clear_us_{};
+    std::uint64_t last_clear_us_{};
+};
+
+// The maneuver latch remains available for immediate fallback. This separate
+// state describes only the command actually handed to the setpoint publisher.
+struct RecoveryGuidance
+{
+    using Input = estimation::PredictInput;
+    using State = estimation::PredictState;
+    std::uint64_t stamp_us{};
+    float previous_roll{};
+    Input input{};
+    // A hold cannot refresh the age of the last complete return evaluation.
+    std::uint64_t evaluated_us{};
+
+    bool sameLongitudinal(const Input & latch) const noexcept
+    {
+        return input.V_cmd == latch.V_cmd && input.h_dot_cmd == latch.h_dot_cmd
+            && (input.h_cmd == latch.h_cmd || (std::isnan(input.h_cmd) && std::isnan(latch.h_cmd)));
+    }
+
+    bool mayRecheckHold(const Input & latch, std::uint64_t now, std::uint64_t period) const noexcept
+    {
+        return period && stamp_us && evaluated_us && evaluated_us <= stamp_us
+            && now >= stamp_us && now - evaluated_us <= 2 * period && sameLongitudinal(latch);
+    }
+
+    static constexpr double max_bank = 0.4363323129985824; // 25 deg
+    static constexpr double max_slew = 1.0471975512; // 60 deg/s
+
+    // Move the commanded bank toward the current nominal lateral command.
+    // Only a continuing Recovery may hold its previous command, and only
+    // after a new forecast with the very same inputs used for the step.
+    template<class Certify>
+    bool stepTowardNominal(const Input & latch, float nominal_acceleration,
+                           std::uint64_t now, std::uint64_t period,
+                           const estimation::PredictParams & limits, double gravity,
+                           Certify && certify, Input & out) const
+    {
+        if (!now || !period || now < stamp_us || !std::isfinite(nominal_acceleration)
+            || !std::isfinite(latch.a_lat_cmd) || !std::isfinite(gravity) || gravity <= 0.
+            || !std::isfinite(limits.phi_setpoint_rate_max) || limits.phi_setpoint_rate_max <= 0.F
+            || !std::isfinite(limits.a_lat_max) || limits.a_lat_max <= 0.F) return false;
+        if (stamp_us && now - stamp_us > 2 * period) return false;
+        // The discrete turn table and predictor can round the same maximum
+        // bank to adjacent floats. Start from the actuator-limited command.
+        const double prior = stamp_us ? input.a_lat_cmd
+            : std::clamp(latch.a_lat_cmd, -limits.a_lat_max, limits.a_lat_max);
+        if (!std::isfinite(prior) || std::abs(prior) > limits.a_lat_max) return false;
+        const auto elapsed = stamp_us ? std::min(now - stamp_us, period) : period;
+        const double slew = elapsed * 1.e-6 * std::min(double(limits.phi_setpoint_rate_max), max_slew);
+        const double bank = std::atan2(prior, gravity);
+        const double target = std::clamp(std::atan2(double(nominal_acceleration), gravity),
+                                         -max_bank, max_bank);
+        Input step = latch;
+        const double accel = gravity * std::tan(std::clamp(target, bank - slew, bank + slew));
+        step.a_lat_cmd = static_cast<float>(std::clamp(accel, -double(limits.a_lat_max),
+                                                      double(limits.a_lat_max)));
+        if (certify(step)) {
+            out = step;
+            return true;
+        }
+        // Never bring back a command from a different longitudinal setpoint.
+        if (!stamp_us || step.a_lat_cmd == input.a_lat_cmd || !sameLongitudinal(latch)
+            || !certify(input)) return false;
+        out = input;
+        return true;
+    }
+
+    // PD laws retain the speed and altitude of the coordinated command.
+    // Angles are in radians.
+    bool propose(RecoveryMode mode, const State & own, float target_course,
+                 const Input & latch, std::uint64_t now, std::uint64_t period,
+                 const estimation::PredictParams & limits, double gravity, Input & out) const
+    {
+        if (!now || !period || now < stamp_us || !std::isfinite(own.phi)
+            || !std::isfinite(own.psi) || !std::isfinite(latch.a_lat_cmd)
+            || !(gravity > 0.) || !(limits.phi_setpoint_rate_max > 0.)) return false;
+        const bool continuing = stamp_us && now - stamp_us <= 2 * period;
+        const double dt = (continuing ? now - stamp_us : period) * 1.e-6;
+        const double prior = continuing ? input.a_lat_cmd : latch.a_lat_cmd;
+        const double bank = std::atan2(prior, gravity);
+        double reference = 0.;
+        if (mode == RecoveryMode::NearestAlignment) {
+            if (!std::isfinite(target_course) || !(own.V > 0.F)) return false;
+            const double delta = target_course - own.psi;
+            const double error = std::atan2(std::sin(delta), std::cos(delta));
+            // Do not choose an arbitrary turn at exactly opposite headings.
+            const double horizontal = std::sqrt(double(own.V)*own.V - double(own.h_dot)*own.h_dot);
+            if (!std::isfinite(horizontal) || horizontal < 1.e-3) return false;
+            if (std::abs(error) < 3.14159)
+                reference = std::atan2(0.55 * horizontal * error, gravity);
+        } else if (mode != RecoveryMode::RollDamping) {
+            return false;
+        }
+        reference = std::clamp(reference, -max_bank, max_bank);
+        const double rate = continuing && dt > 0.
+            ? std::clamp((own.phi - previous_roll) / dt,
+                    -double(limits.phi_rate_max), double(limits.phi_rate_max)) : 0.;
+        const double target = std::clamp(reference + 0.35 * (reference - own.phi)
+            - 0.12 * rate, -max_bank, max_bank);
+        const double slew = dt * std::min(double(limits.phi_setpoint_rate_max), max_slew);
+        const double cmd = gravity * std::tan(std::clamp(target, bank - slew, bank + slew));
+        out = latch;
+        out.a_lat_cmd = static_cast<float>(std::clamp(cmd, -double(limits.a_lat_max),
+                                                           double(limits.a_lat_max)));
+        return std::isfinite(out.a_lat_cmd);
+    }
+};
+}  // namespace collision_avoidance::selection

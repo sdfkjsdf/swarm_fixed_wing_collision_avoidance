@@ -24,6 +24,9 @@
 #include <collision_avoidance/selection/ReturnBarrier.hpp>
 #include <collision_avoidance/selection/DependencyReturn.hpp>
 #include <collision_avoidance/selection/CpaGuardReturn.hpp>
+#include <collision_avoidance/selection/DcpaTermination.hpp>
+#include <collision_avoidance/selection/DcpaOdometry.hpp>
+#include <collision_avoidance/selection/RecoveryGuidance.hpp>
 #include <collision_avoidance/common/StoppedRecordBuffer.hpp>
 #include <collision_avoidance/selection/ManeuverCombinationEvaluator.hpp>
 #include <collision_avoidance/selection/ManeuverBudgetTrace.hpp>
@@ -102,6 +105,13 @@ struct ManeuverSelectionWorkerParams
     double active_switch_minimum_ad_margin_m{0.0};
     double release_margin_m{0.0};
     std::uint64_t release_dwell_us{0};
+    RecoveryMode recovery_mode{RecoveryMode::Disabled};
+    // Keep the original raw-sample freshness gate unless the compensated
+    // fusion-horizon experiment is explicitly enabled.
+    bool dcpa_use_compensated_belief{false};
+    bool dcpa_use_odometry{false};
+    // Only for local lockstep PX4 instances sharing one Gazebo clock.
+    bool sitl_lockstep{false};
     bool joint_return_enabled{false};
     bool dependency_return_enabled{false};
     bool cpa_guard_return_enabled{false};
@@ -272,6 +282,8 @@ struct ManeuverSelectionDecision
         std::numeric_limits<double>::quiet_NaN()};
     std::uint8_t threat_candidate_id{
         static_cast<std::uint8_t>(estimation::ManeuverCandidateId::RollZero)};
+    bool recovery_active{false};
+    std::uint64_t recovery_timestamp_us{};
     estimation::PredictInput ownship_input{};
     double pmr_m{0.0};
     double masd_m{0.0};
@@ -368,6 +380,9 @@ struct ManeuverSelectionDecision
    same-epoch cross-check before any tuple is committed. */
 struct ManeuverSelectionPeerDecision
 {
+    bool recovery_active{false};
+    std::uint64_t recovery_timestamp_us{};
+    estimation::PredictInput recovery_input{};
     int vehicle_id{-1};
     std::uint64_t selection_timestamp_us{0};
     std::uint64_t local_selection_epoch{0};
@@ -523,6 +538,14 @@ inline bool v4HorizonFailClosedRequested(
         && safe_control_status == SafeControlSetStatus::SearchSetInfeasible;
 }
 
+// Local, non-wire diagnostics. Labels point to string literals only.
+struct RecoveryTrace
+{
+    const char * event{};
+    const char * reason{};
+    int peer{-1};
+};
+
 struct ManeuverSelectionWorkerOutput
 {
     std::uint64_t generated_timestamp_us{0};
@@ -535,6 +558,7 @@ struct ManeuverSelectionWorkerOutput
     bool has_decision{false};
     ReturnReport return_report{};
     DependencyReport dependency_report{};
+    RecoveryTrace recovery_trace{};
 };
 
 class ManeuverSelectionWorker
@@ -568,6 +592,7 @@ public:
     bool pushOwnshipBelief(
         const ManeuverSelectionBeliefSnapshot & snapshot,
         const BeliefArrivalTiming & arrival = {}) noexcept;
+    bool pushDcpaOdometry(const DcpaOdometrySample & sample) noexcept;
     bool pushAirspeed(
         const ManeuverSelectionAirspeedSnapshot & snapshot) noexcept;
     bool pushNominalSetpoint(
@@ -636,6 +661,10 @@ private:
 
     struct InputStorage
     {
+        // Keep high-rate odometry out of the ordered belief / selection inbox.
+        common::SpscQueue<DcpaOdometrySample, 128> odometry{};
+        std::atomic<bool> odometry_lost{false};
+        DcpaOdometry dcpa_tracks{};
         common::OrderedSpscInbox<WorkerInput, kMaximumSelectionAircraft,
             kSelectionWorkerInputCapacity> inbox{};
         std::array<WorkerInput, kSelectionWorkerInputCapacity> batch{};
@@ -809,8 +838,13 @@ private:
         // A valid activation sample supplies every currently active peer here.
         std::array<const estimation::ReceivedTrajectoryIntent *,
             kMaximumSelectionAircraft> active_peer_intents{};
+        // Exact input revisions resolved by the read-only selected-best check.
+        std::array<estimation::PredictInput, kMaximumSelectionAircraft> selected_inputs{};
         DependencyReport evidence{};
         std::array<std::uint64_t, kMaximumSelectionAircraft> state_stamps{};
+        const char * peer_error{};
+        int failed_peer{-1};
+        bool peers_valid{false};
         bool reverse_safe{false};
         bool attempted{false};
         bool valid{false};
@@ -825,6 +859,12 @@ private:
     CpaGuardCheck checkCpaReturn(std::uint64_t now_us,
         const ManeuverActivationStatus &active, const ManeuverActivationSample &sample,
         NominalIntentSet &nominal, bool new_request);
+    const estimation::ReceivedTrajectoryIntent * latestPeerAnchor(std::size_t id) const;
+    bool dcpaClear(std::uint64_t now_us) const;
+    bool recoveryCommand(std::uint64_t now_us, const NominalIntentSet & nominal,
+                         const estimation::PredictInput & latch, estimation::PredictInput & out,
+                         bool hold_only, RecoveryTrace & trace);
+    bool peerRecoveryIntent(std::size_t id, std::uint64_t now_us);
     bool buildNominalIntentSet(
         std::uint64_t now_us,
         NominalIntentSet & nominal);
@@ -836,14 +876,17 @@ private:
         bool selected_best_only = false);
     std::uint32_t selectedComponentMemberMask(
         std::size_t aircraft_index) const noexcept;
-    bool selectedComponentActivationRequested(
+    std::uint32_t selectedComponentActivationRequests(
         std::uint32_t ownship_component_mask) const noexcept;
     ReturnSafetyEvaluation evaluateReturnSafety(
         std::uint64_t now_us,
         bool check_ownship_transition,
         NominalIntentSet & nominal);
-    bool allPeersConfirmPostRelease(
-        std::uint64_t now_us, std::uint64_t activation_us) const noexcept;
+    bool checkOwnshipReturn(
+        std::uint64_t now_us, NominalIntentSet & nominal,
+        ManeuverSelectionDecision & decision);
+    bool evaluateNextActivation(
+        std::uint64_t now_us, const NominalIntentSet & nominal, double & minimum_ad_m);
     void applyFormationActivationGate(
         std::uint64_t now_us,
         bool nominal_safe,
@@ -877,6 +920,11 @@ private:
     ReturnBarrier m_return_barrier;
     DependencyReturn m_dependency_return;
     CpaGuardReturn m_cpa_return;
+    DcpaTermination m_dcpa;
+    RecoveryGuidance m_recovery{};
+    RecoveryReentry m_recovery_reentry{};
+    std::array<estimation::ReceivedTrajectoryIntent, kMaximumSelectionAircraft>
+        m_peer_recovery_intents{};
     using CpaRecords = common::StoppedRecordBuffer<CpaGuardCheck, 32768>;
     std::unique_ptr<CpaRecords> m_cpa_records;
     std::uint64_t m_nominal_published_us{0};
@@ -973,9 +1021,6 @@ private:
     ManeuverSelectionDecision m_latest_selection_decision{};
     bool m_has_selected_combination{false};
     bool m_safe_rejoin_active{false};
-    JointCombinationEvaluation m_last_post_release_evaluation{};
-    std::uint64_t m_last_post_release_evaluation_timestamp_us{0};
-    bool m_has_last_post_release_evaluation{false};
     std::uint64_t m_last_activation_monitor_timestamp_us{0};
     std::uint64_t m_selection_epoch{0};
     std::uint64_t m_epoch_generation_timestamp_us{0};
