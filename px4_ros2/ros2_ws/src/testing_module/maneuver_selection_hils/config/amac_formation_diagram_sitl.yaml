@@ -1,0 +1,44 @@
+# Optional five-aircraft SITL profile for the leader-follower sweep.
+# Select with AMAC_POLICY_CONFIG. Leave the shared flight policy unchanged.
+# Only new requests are eligible for the per-peer formation check.
+"/**":
+  ros__parameters:
+    amac_full_horizon_ad_enabled: true
+    amac_release_margin_m: 1.0
+    amac_release_dwell_ms: 250
+    amac_active_switching_enabled: true
+    amac_active_switch_cost_margin: 0.01
+    amac_active_switch_minimum_ad_margin_m: 1.0
+    positive_margin_filter_enabled: false
+
+    sweep_slot_step_m: 28.0
+    flocking_desired_distance: 28.0
+    formation_discrimination_enabled: true
+    formation_profile_name: sitl_empirical_2m_no_fdz
+    formation_profile_kind: uav_calibrated
+    formation_clearance_table: false
+    formation_lookup_policy: reject_outside_table
+    formation_aggregation_policy: per_threat_exemption_only
+    formation_maximum_state_age_s: 0.25
+    formation_maximum_timestamp_skew_s: 0.25
+    formation_maximum_future_skew_s: 0.0
+    formation_representative_wingspan_m: 2.144
+
+    # Flat (range in m, closing speed in m/s) pairs. Exit describes
+    # diagram membership only. The active maneuver has its own release checks.
+    formation_closure_upper_entry_table: [
+      10.0, 0.3493789333394316,
+      11.0, 0.3493789333394316,
+      67.0, 1.0015789814151383,
+      152.4, 1.0015789814151383]
+    formation_closure_upper_exit_table: [
+      10.0, 0.4192547200073179,
+      11.0, 0.4192547200073179,
+      67.0, 1.2018947776981659,
+      160.02, 1.2018947776981659]
+    formation_closure_lower_entry_mps: -0.8904657657351784
+    formation_closure_lower_exit_mps: -0.8904657657351784
+    formation_max_range_entry_m: 152.4
+    formation_max_range_exit_m: 160.02
+    formation_fdz_entry_limit_m: 0.0
+    formation_fdz_exit_limit_m: 0.0
