@@ -9,15 +9,15 @@
    기준 문서: md_file/TASK_trajectory_predictor.md  (§2.3, §2.5, §7)
               md_file/PATCH_trajectory_predictor_phi_based.md (2026-05-11)
    ────────────────────────────────────────────────────────────────────
-   evaluateODE (§2.3, PATCH 적용 후 — Beard-McLain 정형):
+   evaluateODE — 조정선회 기반 고정익 축약 모델:
      V_h         = sqrt(V^2 - h_dot^2)         (수평 속도, V_h_min 으로 floor)
      p_n_dot     = V_h * cos(psi)
      p_e_dot     = V_h * sin(psi)
      h_dot_pos   = h_dot                        (위치 h 의 미분 = 상태 h_dot)
      V_dot       = (V_cmd - V) / tau_V - bank_drag_mps2 * bounded_tan_phi^2
      psi_dot     = g * tan(phi) / V_h           ★ 조정선회 (정형)
-     h_ddot      = (h_dot_cmd - h_dot) / tau_hdot
-     phi_dot     = (phi_cmd   - phi  ) / tau_phi   ★ roll loop 1차 지연
+     h_ddot      = (h_dot_cmd - h_dot) / tau_hdot + b_h * (h_cmd - h)
+     phi_dot     = clamp((phi_setpoint - phi) / tau_phi, ±phi_rate_max)
 
    외부 입력 변환 (stepRK4 진입 시 1회):
      phi_cmd     = atan2(a_lat_cmd, g)          a_lat_cmd ∈ [-g·tan(50°), +g·tan(50°)]
@@ -38,7 +38,7 @@
    stepRK4 (§7):
      u_sat = applyInputSaturation(u)
      x_sat = applyStateSafety(x)
-     u_int = { V_cmd, h_dot_cmd, atan2(a_lat_cmd, g) }     ★ 1회 변환
+     phi_setpoint approaches atan2(a_lat_cmd, g) at the commanded slew limit.
      k1..k4 = f(...)
      x_next = applyStateSafety( x + dt/6·(k1+2k2+2k3+k4) )
    ════════════════════════════════════════════════════════════════════ */
@@ -55,29 +55,29 @@ namespace
 {
 
 /* 표준 중력 — PATCH §3.3 의 constexpr 9.80665 */
-constexpr double k_g = 9.80665;
+constexpr float k_g = 9.80665F;
 
 /* phi hard limit — PATCH §3.6, FW_R_LIM 50° 에 안전 마진 두고 ±60° */
-constexpr double k_phi_hard_limit = 1.047197551;   /* 60° in rad */
+constexpr float k_phi_hard_limit = 1.047197551F;   /* 60° in rad */
 
-/* psi 를 [-pi, pi] 로 wrap — 분기 없음 (fmod 2회) */
-inline double wrapPi(double a)
+/* psi 를 [-pi, pi] 로 wrap — 정상 범위에서 입력값 유지 */
+inline float wrapPi(float a)
 {
-    constexpr double kTwoPi = 2.0 * M_PI;
-    a = std::fmod(a + M_PI,         kTwoPi);
-    a = std::fmod(a + kTwoPi,       kTwoPi);   /* 음수 처리 — 분기 0 */
-    return a - M_PI;
+    constexpr float pi = static_cast<float>(M_PI);
+    if (a >= -pi && a < pi) return a;
+    const float wrapped = std::remainder(a, 2.F * pi);
+    return wrapped == pi ? -pi : wrapped;
 }
 
 /* 분기 없는 clamp — fmin/fmax 만 사용 (§6.2 권고) */
-inline double clampFM(double v, double lo, double hi)
+inline float clampFM(float v, float lo, float hi)
 {
     return std::fmin(std::fmax(v, lo), hi);
 }
 
 /* PredictState + scalar*PredictState — RK4 가중평균용 헬퍼.
    ★ PATCH: 마지막 멤버 a_lat → phi 명명 변경. 산술 동일. */
-inline PredictState scaleAndAdd(const PredictState & x, double s, const PredictState & d)
+inline PredictState scaleAndAdd(const PredictState & x, float s, const PredictState & d)
 {
     return PredictState{
         x.p_n   + s * d.p_n,
@@ -92,20 +92,20 @@ inline PredictState scaleAndAdd(const PredictState & x, double s, const PredictS
 
 /* k1 + 2 k2 + 2 k3 + k4 의 가중합 — RK4 최종 합산 전용 */
 inline PredictState rk4Combine(const PredictState & x,
-                               double dt_over_6,
+                               float dt_over_6,
                                const PredictState & k1,
                                const PredictState & k2,
                                const PredictState & k3,
                                const PredictState & k4)
 {
     return PredictState{
-        x.p_n   + dt_over_6 * (k1.p_n   + 2.0 * k2.p_n   + 2.0 * k3.p_n   + k4.p_n  ),
-        x.p_e   + dt_over_6 * (k1.p_e   + 2.0 * k2.p_e   + 2.0 * k3.p_e   + k4.p_e  ),
-        x.h     + dt_over_6 * (k1.h     + 2.0 * k2.h     + 2.0 * k3.h     + k4.h    ),
-        x.V     + dt_over_6 * (k1.V     + 2.0 * k2.V     + 2.0 * k3.V     + k4.V    ),
-        x.psi   + dt_over_6 * (k1.psi   + 2.0 * k2.psi   + 2.0 * k3.psi   + k4.psi  ),
-        x.h_dot + dt_over_6 * (k1.h_dot + 2.0 * k2.h_dot + 2.0 * k3.h_dot + k4.h_dot),
-        x.phi   + dt_over_6 * (k1.phi   + 2.0 * k2.phi   + 2.0 * k3.phi   + k4.phi  ),
+        x.p_n   + dt_over_6 * (k1.p_n   + 2.0F * k2.p_n   + 2.0F * k3.p_n   + k4.p_n  ),
+        x.p_e   + dt_over_6 * (k1.p_e   + 2.0F * k2.p_e   + 2.0F * k3.p_e   + k4.p_e  ),
+        x.h     + dt_over_6 * (k1.h     + 2.0F * k2.h     + 2.0F * k3.h     + k4.h    ),
+        x.V     + dt_over_6 * (k1.V     + 2.0F * k2.V     + 2.0F * k3.V     + k4.V    ),
+        x.psi   + dt_over_6 * (k1.psi   + 2.0F * k2.psi   + 2.0F * k3.psi   + k4.psi  ),
+        x.h_dot + dt_over_6 * (k1.h_dot + 2.0F * k2.h_dot + 2.0F * k3.h_dot + k4.h_dot),
+        x.phi   + dt_over_6 * (k1.phi   + 2.0F * k2.phi   + 2.0F * k3.phi   + k4.phi  ),
     };
 }
 
@@ -153,7 +153,7 @@ PredictState TrajectoryPredict::applyStateSafety(const PredictState & x) const
        물리적 V_min (실속 한계) 검증은 호출자 또는 결과 후처리 책임. */
     y.V = std::fmax(y.V, m_params.V_h_min);
     /* |h_dot| < 0.99 * V — V_h 가 0 으로 가는 것 방지 */
-    const double cap = 0.99 * y.V;
+    const float cap = 0.99F * y.V;
     y.h_dot = clampFM(y.h_dot, -cap, cap);
     /* phi clamp ±60° — tan(±π/2) 발산 방지 (FW_R_LIM 50° 에 마진 10°) */
     y.phi = clampFM(y.phi, -k_phi_hard_limit, k_phi_hard_limit);
@@ -171,13 +171,13 @@ PredictState TrajectoryPredict::evaluateODE(const PredictState & x,
                                             const InternalInput & u) const
 {
     /* 수평 속도 (NaN/0 가드) */
-    const double V_sq    = x.V * x.V;
-    const double hdot_sq = x.h_dot * x.h_dot;
-    const double V_h_raw = std::sqrt(std::fmax(V_sq - hdot_sq, 0.0));
-    const double V_h     = std::fmax(V_h_raw, m_params.V_h_min);
+    const float V_sq    = x.V * x.V;
+    const float hdot_sq = x.h_dot * x.h_dot;
+    const float V_h_raw = std::sqrt(std::fmax(V_sq - hdot_sq, 0.0F));
+    const float V_h     = std::fmax(V_h_raw, m_params.V_h_min);
 
-    const double cos_psi = std::cos(x.psi);
-    const double sin_psi = std::sin(x.psi);
+    const float cos_psi = std::cos(x.psi);
+    const float sin_psi = std::sin(x.psi);
 
     PredictState d;
     d.p_n   = V_h * cos_psi;                                  /* 변경 없음 */
@@ -186,8 +186,8 @@ PredictState TrajectoryPredict::evaluateODE(const PredictState & x,
     // In a coordinated level turn, the excess induced drag scales with
     // load factor squared minus one, i.e. tan(bank)^2. Bound the empirical
     // term to the calibrated bank envelope when propagating off-nominal states.
-    const double tan_bank = std::tan(x.phi);
-    const double bank_load = std::min(std::abs(tan_bank), m_params.a_lat_max / k_g);
+    const float tan_bank = std::tan(x.phi);
+    const float bank_load = std::min(std::abs(tan_bank), m_params.a_lat_max / k_g);
     d.V = (u.V_cmd - x.V) / m_params.tau_V - m_params.bank_drag_mps2 * bank_load * bank_load;
     d.psi   = k_g * tan_bank / V_h;                    /* ★ PATCH: phi 기반 조정선회 */
 
@@ -204,7 +204,7 @@ PredictState TrajectoryPredict::evaluateODE(const PredictState & x,
        large commands and roll reversals cannot imply an unattainable initial
        roll rate while preserving the identified first-order response for
        small attitude errors. */
-    const double phi_rate_raw = (u.phi_cmd - x.phi) / m_params.tau_phi;
+    const float phi_rate_raw = (u.phi_cmd - x.phi) / m_params.tau_phi;
     d.phi = clampFM(
         phi_rate_raw, -m_params.phi_rate_max, m_params.phi_rate_max);
     return d;
@@ -216,31 +216,31 @@ PredictState TrajectoryPredict::evaluateODE(const PredictState & x,
    ★ PATCH: stepRK4 진입 시 a_lat_cmd → phi_cmd atan2 변환 1회.
             그 InternalInput 으로 4 stages 모두 평가.
    ───────────────────────────────────────────────────────────────── */
-double TrajectoryPredict::rollSetpointAfter(
-    double initial_roll_setpoint, const PredictInput & input, double dt) const
+float TrajectoryPredict::rollSetpointAfter(
+    float initial_roll_setpoint, const PredictInput & input, float dt) const
 {
-    const double requested = std::atan2(
+    const float requested = std::atan2(
         clampFM(input.a_lat_cmd, -m_params.a_lat_max, m_params.a_lat_max), k_g);
-    const double limit = std::max(0.0, m_params.phi_setpoint_rate_max * dt);
+    const float limit = std::max(0.0F, m_params.phi_setpoint_rate_max * dt);
     return initial_roll_setpoint
         + clampFM(requested - initial_roll_setpoint, -limit, limit);
 }
 
 PredictState TrajectoryPredict::stepRK4(const PredictState & x,
                                         const PredictInput & u,
-                                        double dt) const
+                                        float dt) const
 {
     /* 1) 입력/상태 saturation 한번 적용 (수치 안전) */
     const PredictInput  u_sat = applyInputSaturation(u);
     PredictState x_sat = applyStateSafety(x);
     if (!std::isfinite(x_sat.phi_setpoint)) x_sat.phi_setpoint = x_sat.phi;
-    if (!(dt > 0.0)) return x_sat;
-    const double requested_roll = std::atan2(u_sat.a_lat_cmd, k_g);
-    const double ramp_time = m_params.phi_setpoint_rate_max > 0.0
+    if (!(dt > 0.0F)) return x_sat;
+    const float requested_roll = std::atan2(u_sat.a_lat_cmd, k_g);
+    const float ramp_time = m_params.phi_setpoint_rate_max > 0.0F
         ? std::abs(requested_roll - x_sat.phi_setpoint)
-            / m_params.phi_setpoint_rate_max : 0.0;
+            / m_params.phi_setpoint_rate_max : 0.0F;
     // Split at the only ramp/hold corner so RK4 does not integrate across it.
-    if (ramp_time > 1.0e-9 && ramp_time < dt - 1.0e-9) {
+    if (ramp_time > 1.0e-9F && ramp_time < dt - 1.0e-9F) {
         auto at_target = stepRK4(x_sat, u_sat, ramp_time);
         at_target.phi_setpoint = requested_roll;
         return stepRK4(at_target, u_sat, dt - ramp_time);
@@ -262,14 +262,14 @@ PredictState TrajectoryPredict::stepRK4(const PredictState & x,
 
     /* 3) RK4 — k1, k2, k3, k4 (모두 같은 u_int 평가, ZOH) */
     const PredictState k1 = evaluateODE(x_sat,                                u_int);
-    u_int.phi_cmd = rollSetpointAfter(x_sat.phi_setpoint, u_sat, 0.5 * dt);
-    const PredictState k2 = evaluateODE(scaleAndAdd(x_sat, 0.5 * dt, k1),     u_int);
-    const PredictState k3 = evaluateODE(scaleAndAdd(x_sat, 0.5 * dt, k2),     u_int);
+    u_int.phi_cmd = rollSetpointAfter(x_sat.phi_setpoint, u_sat, 0.5F * dt);
+    const PredictState k2 = evaluateODE(scaleAndAdd(x_sat, 0.5F * dt, k1),     u_int);
+    const PredictState k3 = evaluateODE(scaleAndAdd(x_sat, 0.5F * dt, k2),     u_int);
     u_int.phi_cmd = rollSetpointAfter(x_sat.phi_setpoint, u_sat, dt);
     const PredictState k4 = evaluateODE(scaleAndAdd(x_sat,        dt, k3),    u_int);
 
     /* 4) 가중평균 */
-    PredictState x_next_raw = rk4Combine(x_sat, dt / 6.0, k1, k2, k3, k4);
+    PredictState x_next_raw = rk4Combine(x_sat, dt / 6.0F, k1, k2, k3, k4);
     x_next_raw.phi_setpoint = u_int.phi_cmd;
 
     /* 5) 후처리: applyStateSafety 재적용 (수치오차로 phi/V_h_min 깨질 가능성 차단) */
@@ -296,23 +296,17 @@ PredictState TrajectoryPredict::stepRK4(const PredictState & x,
    ───────────────────────────────────────────────────────────────── */
 void TrajectoryPredict::extractAt(const PredictState & x,
                                    Vec3 & out_pos,
-                                   Vec3 * out_vel) const
+                                   Vec3 * out_vel)
 {
-    /* 위치 — NED frame.
-       ★ 2026-05-13: double → float narrowing. PredictState 내부는 double (RK4 정밀도),
-       외부 Vec3 는 float (PX4 / ROS2 일관). 명시적 static_cast 로 narrowing 의도 표명. */
-    out_pos.x = static_cast<float>( x.p_n);
-    out_pos.y = static_cast<float>( x.p_e);
-    out_pos.z = static_cast<float>(-x.h);
+    out_pos = {x.p_n, x.p_e, -x.h};
 
-    /* 속도 — 호출자 필요 시만 계산 (cos/sin/sqrt 비용 절약) */
     if (out_vel) {
-        const double V_sq    = x.V * x.V;
-        const double hdot_sq = x.h_dot * x.h_dot;
-        const double V_h     = std::sqrt(std::fmax(V_sq - hdot_sq, 0.0));
-        out_vel->x = static_cast<float>( V_h * std::cos(x.psi));
-        out_vel->y = static_cast<float>( V_h * std::sin(x.psi));
-        out_vel->z = static_cast<float>(-x.h_dot);
+        const float V_sq    = x.V * x.V;
+        const float hdot_sq = x.h_dot * x.h_dot;
+        const float V_h     = std::sqrt(std::fmax(V_sq - hdot_sq, 0.0F));
+        out_vel->x = V_h * std::cos(x.psi);
+        out_vel->y = V_h * std::sin(x.psi);
+        out_vel->z = -x.h_dot;
     }
 }
 

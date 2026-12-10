@@ -61,3 +61,60 @@ def test_invalid_plan_not_launched(tmp_path):
     with pytest.raises(ValueError):
         layout.prepare(plan, 1, out)
     assert not out.exists()
+
+
+def test_three_lap_departures_are_reproducible_and_face_inbound(tmp_path):
+    import math
+
+    plan = layout.make_plan(77, 2, layout.INBOUND)
+    assert plan == layout.make_plan(77, 2, layout.INBOUND)
+    assert plan["cases"][0]["east_north_m"] != plan["cases"][1]["east_north_m"]
+    for case in plan["cases"]:
+        output = tmp_path / str(case["case_id"])
+        layout.prepare(plan, case["case_id"], output, layout.INBOUND)
+        config = yaml.safe_load((output / "coordinate.yaml").read_text())
+        assert (
+            config["coordinate_transformer_node"]["ros__parameters"]["transform_mode"]
+            == "px4_map_reference"
+        )
+        points = case["east_north_m"]
+        assert math.dist(points[0], layout.CENTER) <= layout.RADIUS
+        for (e, n), course in zip(points[1:], case["courses_rad"][1:]):
+            assert 6799.999 <= math.dist((e, n), layout.CENTER) <= 7800.001
+            assert course == pytest.approx(math.atan2(layout.CENTER[0] - e, layout.CENTER[1] - n))
+    with pytest.raises(ValueError):
+        layout.prepare(plan, 1, tmp_path / "wrong")
+
+
+def test_outward_layout_increases_every_pair_distance_and_aligns_spawn_yaw(tmp_path):
+    plan = layout.make_plan(2495, 5, layout.OUTWARD)
+    for case in plan['cases']:
+        folder = tmp_path / str(case['case_id'])
+        layout.prepare(plan, case['case_id'], folder, layout.OUTWARD)
+        spawn = yaml.safe_load((folder / 'spawn.yaml').read_text())['spawn_positions']
+        points = case['east_north_m']
+        future = []
+        for i, ((east, north), course) in enumerate(zip(points,case['courses_rad'])):
+            yaw = spawn[f'px4_{i}']['yaw']
+            assert yaw == pytest.approx(math.pi/2-course,abs=1.e-6)
+            future.append((east+100*math.sin(course), north+100*math.cos(course)))
+        for i in range(5):
+            for j in range(i):
+                assert math.dist(future[i],future[j]) > math.dist(points[i],points[j])
+
+
+def test_sweep_seed_parallel_spacing_and_yaw(tmp_path):
+    plan = layout.make_plan(20261209, 100, layout.SWEEP)
+    for case in plan["cases"]:
+        points = case["east_north_m"]
+        assert layout.min_distance(points) >= 300.
+        assert points[0] == list(layout.CENTER)
+        assert all(p[0] < points[0][0] for p in points[1:])
+        assert case["courses_rad"] == [layout.COURSE]*5
+    layout.prepare(plan, 1, tmp_path/"launch", layout.SWEEP)
+    spawn = yaml.safe_load((tmp_path/"launch"/"spawn.yaml").read_text())
+    assert all(math.isclose(p["yaw"], math.pi/2-layout.COURSE, abs_tol=1e-6)
+               for p in spawn["spawn_positions"].values())
+    plan["cases"][0]["courses_rad"][2] += .5
+    with pytest.raises(ValueError):
+        layout.prepare(plan, 1, tmp_path/"bad", layout.SWEEP)

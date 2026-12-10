@@ -12,6 +12,7 @@
 namespace collision_avoidance::estimation
 {
 
+// The shared evaluation clock also serves double-precision scheduling callers.
 inline constexpr double kTrajectoryIntentStepSeconds = 0.1;
 inline constexpr double kTrajectoryIntentHorizonSeconds =
     static_cast<double>(kTrajectoryPointCount - 1)
@@ -44,9 +45,9 @@ struct ManeuverCandidateTable
 };
 
 ManeuverCandidateTable makeLevelTurnCandidateTable(
-    double raw_ground_speed_command,
-    double height_command,
-    double gravity = 9.80665) noexcept;
+    float raw_ground_speed_command,
+    float height_command,
+    float gravity = 9.80665F) noexcept;
 
 /* Fixed-size, ROS-independent A-to-B payload. Predictor parameters, horizon
    and sample times remain a preflight contract.  The selected candidate's

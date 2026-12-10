@@ -319,7 +319,7 @@ bool CertifiedComponentManeuverEvaluator::evaluate(
                 ++combination.evaluated_pair_count;
                 if (evaluation->ad_m < combination.minimum_ad_m) {
                     combination.minimum_ad_m = evaluation->ad_m;
-                    combination.minimum_pmr_m = evaluation->pmr_m;
+                    combination.minimum_pmr_m = evaluation->ad_range_m;
                     combination.minimum_masd_m = evaluation->masd_m;
                 }
                 if (!evaluation->feasible
@@ -428,7 +428,7 @@ bool CertifiedComponentManeuverEvaluator::evaluateTuple(
             ++candidate.evaluated_pair_count;
             if (evaluation->ad_m < candidate.minimum_ad_m) {
                 candidate.minimum_ad_m = evaluation->ad_m;
-                candidate.minimum_pmr_m = evaluation->pmr_m;
+                candidate.minimum_pmr_m = evaluation->ad_range_m;
                 candidate.minimum_masd_m = evaluation->masd_m;
             }
             if (!evaluation->feasible

@@ -33,6 +33,7 @@ private:
     {
         SpawnOffset,
         GeodeticReference,
+        Px4MapReference,
     };
 
     struct AgentReference
@@ -41,11 +42,11 @@ private:
         bool valid{false};
     };
 
-    bool translationForAgent(int agent, std::array<double, 3> & translation) const;
+    bool translationForAgent(int agent, double north_m, double east_m, std::array<double, 3> & translation) const;
     bool translationFromReference(
         double latitude_deg,
         double longitude_deg,
-        double altitude_m,
+        double altitude_m, double north_m, double east_m,
         std::array<double, 3> & translation) const;
     void warnMissingReference(int agent);
 

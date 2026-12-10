@@ -39,7 +39,9 @@ struct PipelineTimingRecord
 // Allocated/value-initialized once before start; no transport or locking here.
 struct StoppedStageTiming
 {
-    static constexpr std::size_t capacity = 16384;
+    // A full 20-minute sweep records 20 Hz trajectories, 4 Hz selections,
+    // coordination updates and activation checks. Allocated only with timing enabled.
+    static constexpr std::size_t capacity = 131072;
     std::array<StageTimingRecord, capacity> records{};
     std::size_t size{0};
     std::uint64_t dropped{0};

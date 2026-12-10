@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 namespace collision_avoidance::control
 {
 
@@ -30,5 +32,10 @@ float applyTurnMinimumEquivalentAirspeed(
     float minimum_level_equivalent_airspeed,
     float lateral_acceleration_command,
     float gravity) noexcept;
+
+// Coordinated level-turn EAS floor for the measured FRD-to-NED attitude.
+// An undefined roll yields NaN. A steep bank saturates at the configured maximum EAS.
+float measuredBankMinimumEas(const std::array<float,4> & attitude,
+                             float minimum_level_eas, float maximum_eas) noexcept;
 
 }  // namespace collision_avoidance::control

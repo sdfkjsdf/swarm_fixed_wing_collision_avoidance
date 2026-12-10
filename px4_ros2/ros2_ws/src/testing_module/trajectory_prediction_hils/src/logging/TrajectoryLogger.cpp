@@ -37,6 +37,7 @@
    ════════════════════════════════════════════════════════════════════ */
 
 #include <trajectory_prediction_hils/logging/TrajectoryLogger.hpp>
+#include <collision_avoidance/estimation/trajectory_prediction/TrajectoryPredict.hpp>
 
 #include <chrono>
 #include <ctime>
@@ -48,7 +49,6 @@ using namespace std::chrono_literals;
 using namespace px4_msgs::msg;
 using collision_avoidance::estimation::PredictState;
 using collision_avoidance::estimation::PoseVel;
-using collision_avoidance::estimation::TrajectorySample;
 
 namespace {
 inline float quatToYaw(float w, float x, float y, float z) {
@@ -219,32 +219,7 @@ void TrajectoryLogger::publishPredictBundle(
        reconstruct 자체는 전역 state를 사용하지 않지만
        *m_reconstructor_mt 의 instance spline을 갱신*하므로, *같은 thread*
        (main executor) 가 호출함을 *전제*. publishPredictBundle 자체가 main thread 단일. */
-    TrajectorySample sample;
-    /* 4 시점 인덱스: 0, 15, 30, 45 (PredictTypes.hpp 의 kSampleIdx_t0/t15/t30/t45). */
-    auto state_to_ned = [](const PredictState & s) -> collision_avoidance::estimation::Vec3 {
-        /* NED 변환: extractAt 와 동일 — pd = -h. 단 본 메서드는 위치만 추출. */
-        return { static_cast<float>(s.p_n), static_cast<float>(s.p_e), static_cast<float>(-s.h) };
-    };
-    auto state_to_vel_ned = [](const PredictState & s) -> collision_avoidance::estimation::Vec3 {
-        /* Beard-McLain coordinate transform — γ = asin(h_dot / V).
-           V > 0 가정 (FW cruise). vn = V cosγ cosψ, ve = V cosγ sinψ, vd = -h_dot. */
-        const double V         = s.V;
-        const double psi       = s.psi;
-        const double h_dot     = s.h_dot;
-        const double sin_gamma = (V > 1e-3) ? (h_dot / V) : 0.0;
-        const double cos_gamma = std::sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
-        return {
-            static_cast<float>(V * cos_gamma * std::cos(psi)),
-            static_cast<float>(V * cos_gamma * std::sin(psi)),
-            static_cast<float>(-h_dot)
-        };
-    };
-    sample.pos_t0  = state_to_ned(traj[0]);
-    sample.vel_t0  = state_to_vel_ned(traj[0]);
-    sample.pos_t15 = state_to_ned(traj[15]);
-    sample.pos_t30 = state_to_ned(traj[30]);
-    sample.pos_t45 = state_to_ned(traj[45]);
-    sample.vel_t45 = state_to_vel_ned(traj[45]);
+    const auto sample = collision_avoidance::estimation::TrajectoryPredict::extractKeySamples(traj);
 
     /* spline 계수 산출 (m_reconstructor_mt 의 instance storage 갱신). */
     m_reconstructor_mt.calculate_clamp_cubic_spline(sample);

@@ -224,6 +224,7 @@ FormationResult FormationDiscriminator::classify(
         return fail_open(FormationDecisionReason::InvalidConfiguration);
     }
     if (!input.ownship.valid || !input.threat.valid ||
+        !finiteNonnegative(input.lookup_reserve_m) || !finiteNonnegative(input.pair_target_m) ||
         !std::isfinite(input.evaluation_timestamp_s) ||
         !std::isfinite(input.ownship.timestamp_s) ||
         !std::isfinite(input.threat.timestamp_s) ||
@@ -282,14 +283,21 @@ FormationResult FormationDiscriminator::classify(
         return fail_open(FormationDecisionReason::InvalidKinematicState);
     }
 
+    // A shape-independent local test. Reserve enough room for the present
+    // spacing error and one horizon of radial relative motion in either direction.
+    const bool symmetric = input.pair_target_m > 0.;
+    const double available = (symmetric
+        ? input.pair_target_m - std::abs(result.range_m - input.pair_target_m)
+        : result.range_m) - input.lookup_reserve_m;
+    const auto policy = symmetric ? FormationLookupPolicy::RejectOutsideTable : m_config.lookup_policy;
     const auto entry_lookup = closureUpperLimit(
-        m_config.closure_upper_entry_table,
-        result.range_m,
-        m_config.lookup_policy);
+        m_config.closure_upper_entry_table, available, policy);
     const auto exit_lookup = closureUpperLimit(
-        m_config.closure_upper_exit_table,
-        result.range_m,
-        m_config.lookup_policy);
+        m_config.closure_upper_exit_table, available, policy);
+    if (symmetric) {
+        result.closure_lower_entry_mps = -entry_lookup.closure_upper_mps;
+        result.closure_lower_exit_mps = -exit_lookup.closure_upper_mps;
+    }
     result.boundary_lookup_valid = entry_lookup.valid && exit_lookup.valid;
     result.entry_closure_limit_mps = entry_lookup.valid
         ? entry_lookup.closure_upper_mps
@@ -298,15 +306,15 @@ FormationResult FormationDiscriminator::classify(
         ? exit_lookup.closure_upper_mps
         : std::numeric_limits<double>::quiet_NaN();
 
-    const bool nominal_fdz = result.range_m <= m_config.fdz_entry_limit_m;
-    const bool relaxed_fdz = result.range_m <= m_config.fdz_exit_limit_m;
+    const bool nominal_fdz = !symmetric && result.range_m <= m_config.fdz_entry_limit_m;
+    const bool relaxed_fdz = !symmetric && result.range_m <= m_config.fdz_exit_limit_m;
     const bool nominal_standby = entry_lookup.valid &&
         result.range_m <= m_config.max_range_entry_m &&
-        result.closure_rate_mps >= m_config.closure_lower_entry_mps &&
+        result.closure_rate_mps >= result.closure_lower_entry_mps &&
         result.closure_rate_mps <= entry_lookup.closure_upper_mps;
     const bool relaxed_standby = exit_lookup.valid &&
         result.range_m <= m_config.max_range_exit_m &&
-        result.closure_rate_mps >= m_config.closure_lower_exit_mps &&
+        result.closure_rate_mps >= result.closure_lower_exit_mps &&
         result.closure_rate_mps <= exit_lookup.closure_upper_mps;
 
     switch (previous_state) {

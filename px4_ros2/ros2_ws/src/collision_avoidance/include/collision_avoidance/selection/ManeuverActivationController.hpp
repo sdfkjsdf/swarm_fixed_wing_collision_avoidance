@@ -14,6 +14,7 @@ enum class ManeuverDeactivationReason : std::uint8_t
     None = 0,
     // Value 1 belonged to the removed CPA termination rule in older bags.
     CoordinatedNominalReturnSafe = 2,
+    CpaAndTransitionSafe = 3,
 };
 
 struct ManeuverActivationSample
@@ -22,8 +23,7 @@ struct ManeuverActivationSample
     bool valid{false};
     double minimum_ad_m{0.0};
     std::uint32_t unsafe_threat_mask{0};
-    // Current pair budgets/kinematics are also used by optional Formation
-    // discrimination; they are not a second termination criterion.
+    // Pair budgets also seed the optional CPA policy on the activation edge.
     std::array<double, kMaximumSelectionAircraft> activation_criteria_m{};
     std::array<std::array<double, 3>, kMaximumSelectionAircraft>
         relative_positions_ned_m{};
@@ -40,8 +40,9 @@ struct ManeuverActivationSample
     // evaluated component tuple and its execution without changing the legacy
     // local-AD trigger when the interaction graph is disabled.
     bool coordinated_activation_requested{false};
-    // Explicit permission from the worker: fresh joint nominal rollout,
-    // ownship transition against active peers, and all peer confirmations.
+    // Permission from the selected return policy. A local CPA guard
+    // must restart its dwell if the active command changes.
+    bool cpa_guard{false};
     bool allow_deactivation{false};
 };
 
@@ -65,6 +66,8 @@ class ManeuverActivationController
 {
 public:
     ManeuverActivationController() = default;
+    ManeuverActivationController(std::uint64_t dwell_us, std::uint64_t max_gap_us)
+    : m_dwell_us(dwell_us), m_max_gap_us(max_gap_us) {}
 
     ManeuverActivationStatus update(
         const ManeuverActivationSample & sample) noexcept;
@@ -78,6 +81,11 @@ public:
 private:
     ManeuverActivationStatus m_status{};
     std::uint64_t m_last_timestamp_us{0};
+    std::uint64_t m_dwell_us{0};
+    std::uint64_t m_max_gap_us{0};
+    std::uint64_t m_safe_since_us{0};
+    bool m_tracking_safe{false};
+    std::uint64_t m_safe_revision{0};
 };
 
 }  // namespace collision_avoidance::selection

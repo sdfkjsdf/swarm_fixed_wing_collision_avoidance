@@ -213,7 +213,7 @@ void debugPrintKeySamples(const TrajectorySample & s, std::ostream & os)
 
 /* ─────────────────────────────────────────────────────────────────
    validateKeySamples — NaN / 비정상 값 sanity check.
-   true 반환 시 *모든 18 double 값이 finite*.
+   true 반환 시 *모든 18 float 값이 finite*.
    false 반환 시 *어딘가 NaN / Inf 있음* (호출자가 fallback 동작 결정).
    ───────────────────────────────────────────────────────────────── */
 bool validateKeySamples(const TrajectorySample & s)
@@ -235,19 +235,15 @@ bool validateKeySamples(const TrajectorySample & s)
    ───────────────────────────────────────────────────────────────── */
 float computeMaxHorizontalDisplacement(const TrajectorySample & s)
 {
-    /* 내부 계산은 double 로 promote (sqrt 정밀도). 최종 반환만 float narrowing. */
-    auto dist = [&s](const Vec3 & p) -> double {
-        const double dx = static_cast<double>(p.x) - static_cast<double>(s.pos_t0.x);
-        const double dy = static_cast<double>(p.y) - static_cast<double>(s.pos_t0.y);
-        return std::sqrt(dx*dx + dy*dy);
+    auto dist = [&s](const Vec3 & p) {
+        return std::hypot(p.x - s.pos_t0.x, p.y - s.pos_t0.y);
     };
-    /* fmax 만 사용 — 분기 회피 (CLAUDE 의 §6.2 원칙 정합) */
-    double d_max = 0.0;
+    float d_max = 0.0F;
     d_max = std::fmax(d_max, dist(s.pos_t0));
     d_max = std::fmax(d_max, dist(s.pos_t15));
     d_max = std::fmax(d_max, dist(s.pos_t30));
     d_max = std::fmax(d_max, dist(s.pos_t45));
-    return static_cast<float>(d_max);
+    return d_max;
 }
 
 } /* namespace collision_avoidance::estimation */

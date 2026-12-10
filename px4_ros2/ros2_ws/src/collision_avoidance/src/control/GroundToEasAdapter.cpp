@@ -74,4 +74,22 @@ float applyTurnMinimumEquivalentAirspeed(
     return std::fmax(raw_equivalent_airspeed, minimum_turn_eas);
 }
 
+float measuredBankMinimumEas(const std::array<float,4> & attitude,
+                             float minimum_level_eas, float maximum_eas) noexcept
+{
+    if (!(minimum_level_eas > 0.F && maximum_eas >= minimum_level_eas)
+        || !std::isfinite(maximum_eas)) return std::numeric_limits<float>::quiet_NaN();
+
+    const auto [w,x,y,z] = attitude;
+    // These two rotation-matrix entries contain cos(pitch) times sin/cos(roll).
+    const float sin_component = 2.F*(w*x + y*z);
+    const float cos_component = w*w - x*x - y*y + z*z;
+    const float length = std::hypot(sin_component, cos_component);
+    if (!std::isfinite(length) || length <= 1.e-6F)
+        return std::numeric_limits<float>::quiet_NaN();
+    const float cos_roll = cos_component / length;
+    if (cos_roll <= 0.F) return maximum_eas;
+    return std::fmin(maximum_eas, minimum_level_eas / std::sqrt(cos_roll));
+}
+
 }  // namespace collision_avoidance::control

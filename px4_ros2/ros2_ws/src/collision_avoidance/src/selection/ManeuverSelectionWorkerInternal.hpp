@@ -91,7 +91,15 @@ inline bool validParams(const ManeuverSelectionWorkerParams & params) noexcept
         || params.trajectory_refresh_period_us == 0
         || params.candidate_refresh_period_us == 0
         || params.coordination_delay_us == 0
+        || (params.joint_return_enabled + params.dependency_return_enabled
+            + params.cpa_guard_return_enabled > 1)
+        || (params.cpa_guard_return_enabled && !params.evaluator_params.full_horizon_ad_enabled)
+        || ((params.joint_return_enabled || params.dependency_return_enabled || params.cpa_guard_return_enabled)
+            && (!params.interaction_graph_params.enabled
+            || !params.release_dwell_us
+            || params.trajectory_refresh_period_us > params.candidate_refresh_period_us/2))
         || params.maximum_belief_delay_us == 0
+        || !std::isfinite(params.release_margin_m) || params.release_margin_m < 0.0
         || (params.interaction_graph_params.enabled
             && (!params.exhaustive_test_mode
                 || params.execution_policy

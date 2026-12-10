@@ -1,0 +1,19 @@
+# Pairwise return evidence, in the common evaluation clock (microseconds).
+uint8 vehicle_id
+uint8 aircraft_count
+uint64 sequence
+uint64 stamp_us
+uint64 activation_us
+uint64 request_us
+uint64 revision
+uint64 nominal_published_us
+uint64[5] seen_activation_us
+uint64[5] seen_revision
+uint32 allow_peer_first
+uint32 must_wait
+uint32 blocked
+uint32 unconfirmed
+uint32 faults
+bool active
+bool ready
+bool released

@@ -29,7 +29,7 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
     int vehicle_id,
     int total_agent_count,
     const selection::ManeuverSelectionWorkerParams & worker_params,
-    DecisionCallback decision_callback)
+    DecisionCallback decision_callback, PeerIntentCallback peer_intent_callback)
 : m_node(node),
   m_vehicle_id(vehicle_id),
   m_total_agent_count(total_agent_count),
@@ -76,6 +76,17 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
             + "/maneuver_selection_decision",
         rclcpp::SensorDataQoS());
 
+    if (worker_params.dependency_return_enabled) {
+        m_dependency_publisher = m_node.create_publisher<DependencyMessage>(
+            "/common/px4_" + std::to_string(m_vehicle_id) + "/return_dependency",
+            rclcpp::SensorDataQoS());
+    }
+    if (worker_params.joint_return_enabled) {
+        m_return_publisher = m_node.create_publisher<ReturnMessage>(
+            "/common/px4_" + std::to_string(m_vehicle_id) + "/return_coordination",
+            rclcpp::SensorDataQoS());
+    }
+
     m_intent_subscriptions.reserve(
         static_cast<std::size_t>(total_agent_count - 1));
     m_decision_subscriptions.reserve(
@@ -85,6 +96,60 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
         if (remote_vehicle_id == m_vehicle_id) {
             continue;
         }
+        if (m_dependency_publisher) {
+            m_dependency_subscriptions.push_back(m_node.create_subscription<DependencyMessage>(
+                "/common/px4_" + std::to_string(remote_vehicle_id) + "/return_dependency",
+                rclcpp::SensorDataQoS(),
+                [this, remote_vehicle_id](DependencyMessage::ConstSharedPtr message) {
+                    if (message->vehicle_id != remote_vehicle_id ||
+                        message->aircraft_count != m_total_agent_count) return;
+                    selection::DependencyReport vote;
+                    vote.sequence = message->sequence;
+                    vote.stamp_us = message->stamp_us;
+                    vote.activation_us = message->activation_us;
+                    vote.request_us = message->request_us;
+                    vote.revision = message->revision;
+                    vote.nominal_published_us = message->nominal_published_us;
+                    vote.seen_activation_us = message->seen_activation_us;
+                    vote.seen_revision = message->seen_revision;
+                    vote.allow_peer_first = message->allow_peer_first;
+                    vote.must_wait = message->must_wait;
+                    vote.blocked = message->blocked;
+                    vote.unconfirmed = message->unconfirmed;
+                    vote.faults = message->faults;
+                    vote.active = message->active;
+                    vote.ready = message->ready;
+                    vote.released = message->released;
+                    if (!m_worker.pushDependencyReport(remote_vehicle_id, vote)) {
+                        RCLCPP_WARN_THROTTLE(m_node.get_logger(), *m_node.get_clock(), 1000,
+                            "Dependency return input dropped");
+                    }
+                }));
+        }
+        if (m_return_publisher) {
+            m_return_subscriptions.push_back(m_node.create_subscription<ReturnMessage>(
+                "/common/px4_" + std::to_string(remote_vehicle_id) + "/return_coordination",
+                rclcpp::SensorDataQoS(),
+                [this, remote_vehicle_id](ReturnMessage::ConstSharedPtr message) {
+                    if (message->vehicle_id != remote_vehicle_id ||
+                        message->aircraft_count != m_total_agent_count) return;
+                    selection::ReturnReport vote;
+                    vote.sequence = message->sequence;
+                    vote.stamp_us = message->stamp_us;
+                    vote.activation_us = message->activation_us;
+                    vote.request_us = message->request_us;
+                    vote.ready_us = message->ready_us;
+                    vote.target_us = message->target_us;
+                    vote.participants = message->participants;
+                    vote.active = message->active;
+                    vote.safe = message->safe;
+                    vote.completed = message->completed;
+                    if (!m_worker.pushReturnReport(remote_vehicle_id, vote)) {
+                        RCLCPP_WARN_THROTTLE(m_node.get_logger(), *m_node.get_clock(), 1000,
+                            "Joint return input dropped");
+                    }
+                }));
+        }
         const std::string remote_intent_topic =
             "/common/px4_" + std::to_string(remote_vehicle_id)
             + "/trajectory_intent";
@@ -92,8 +157,9 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
             std::make_unique<TrajectoryIntentSubscription>(
                 m_node,
                 remote_intent_topic,
-                [this, remote_vehicle_id](
+                [this, remote_vehicle_id, peer_intent_callback](
                     const estimation::TrajectoryIntentPacket & packet) {
+                    if (peer_intent_callback) peer_intent_callback(remote_vehicle_id, packet);
                     if (!m_worker.pushRemoteIntent(
                             remote_vehicle_id, packet)) {
                         RCLCPP_WARN_THROTTLE(
@@ -381,7 +447,7 @@ void DistributedManeuverSelectionRuntime::onBelief(
          row < estimation::kEstimatorBeliefDimension; ++row) {
         for (std::size_t column = row;
              column < estimation::kEstimatorBeliefDimension; ++column) {
-            const double value = message.covariance_upper_triangle[packed_index++];
+            const float value = message.covariance_upper_triangle[packed_index++];
             snapshot.belief.covariance[
                 row * estimation::kEstimatorBeliefDimension + column] = value;
             snapshot.belief.covariance[
@@ -468,6 +534,7 @@ void DistributedManeuverSelectionRuntime::drainWorkerOutput()
                 message.nominal_lateral_acceleration_mps2 =
                     static_cast<float>(
                         decision.nominal_lateral_acceleration_mps2);
+                message.cpa_clear = decision.cpa_clear;
                 message.post_release_evaluated =
                     decision.post_release_evaluated;
                 message.post_release_safe = decision.post_release_safe;
@@ -590,6 +657,46 @@ void DistributedManeuverSelectionRuntime::drainWorkerOutput()
                     decision.v4_candidates.status);
                 message.v4_candidate_count = static_cast<std::uint8_t>(
                     decision.v4_candidates.candidate_count);
+                if (m_dependency_publisher && output->dependency_report.sequence) {
+                    const auto &vote = output->dependency_report;
+                    DependencyMessage report;
+                    report.vehicle_id = m_vehicle_id;
+                    report.aircraft_count = m_total_agent_count;
+                    report.sequence = vote.sequence;
+                    report.stamp_us = vote.stamp_us;
+                    report.activation_us = vote.activation_us;
+                    report.request_us = vote.request_us;
+                    report.revision = vote.revision;
+                    report.nominal_published_us = vote.nominal_published_us;
+                    report.seen_activation_us = vote.seen_activation_us;
+                    report.seen_revision = vote.seen_revision;
+                    report.allow_peer_first = vote.allow_peer_first;
+                    report.must_wait = vote.must_wait;
+                    report.blocked = vote.blocked;
+                    report.unconfirmed = vote.unconfirmed;
+                    report.faults = vote.faults;
+                    report.active = vote.active;
+                    report.ready = vote.ready;
+                    report.released = vote.released;
+                    m_dependency_publisher->publish(report);
+                }
+                if (m_return_publisher && output->return_report.sequence) {
+                    const auto &vote = output->return_report;
+                    ReturnMessage report;
+                    report.vehicle_id = m_vehicle_id;
+                    report.aircraft_count = m_total_agent_count;
+                    report.sequence = vote.sequence;
+                    report.stamp_us = vote.stamp_us;
+                    report.activation_us = vote.activation_us;
+                    report.request_us = vote.request_us;
+                    report.ready_us = vote.ready_us;
+                    report.target_us = vote.target_us;
+                    report.participants = vote.participants;
+                    report.active = vote.active;
+                    report.safe = vote.safe;
+                    report.completed = vote.completed;
+                    m_return_publisher->publish(report);
+                }
                 m_decision_publisher->publish(message);
             }
             latest_control_decision = output->decision;

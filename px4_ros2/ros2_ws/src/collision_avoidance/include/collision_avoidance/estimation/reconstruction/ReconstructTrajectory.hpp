@@ -214,7 +214,7 @@ void debugPrintKeySamples(const TrajectorySample & s,
 
 
 /* ── validateKeySamples ───────────────────────────────────────────
-   NaN / Inf sanity check. true = 모든 18 double finite.
+   NaN / Inf sanity check. true = 모든 18 float finite.
    호출자가 publish / 충돌 검사 *전 단계의 가드* 로 사용. */
 bool validateKeySamples(const TrajectorySample & s);
 
@@ -222,7 +222,7 @@ bool validateKeySamples(const TrajectorySample & s);
 /* ── computeMaxHorizontalDisplacement ─────────────────────────────
    t=0 ~ t=4.5s 까지 *수평 displacement* 의 최댓값.
    *look-ahead 범위* (예: collision check 반경 결정) 에 사용.
-   ★ 반환 타입 float — Vec3 와 일관 (내부 계산은 double promote, 반환만 narrowing). */
+   ★ 반환 타입 float — Vec3 와 일관. */
 float computeMaxHorizontalDisplacement(const TrajectorySample & s);
 
 

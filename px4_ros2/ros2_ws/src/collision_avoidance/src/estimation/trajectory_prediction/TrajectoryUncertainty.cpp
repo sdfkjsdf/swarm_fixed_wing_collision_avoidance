@@ -12,29 +12,26 @@ namespace
 constexpr std::size_t kX = kPredictStateDimension;
 constexpr std::size_t kZ = kEstimatorBeliefDimension;
 
-double wrapAngle(double angle)
+float wrapAngle(float angle)
 {
-    constexpr double two_pi = 2.0 * M_PI;
-    angle = std::fmod(angle + M_PI, two_pi);
-    angle = std::fmod(angle + two_pi, two_pi);
-    return angle - M_PI;
+    return std::remainder(angle, 2.0F * static_cast<float>(M_PI));
 }
 
-std::array<double, kX> toArray(const PredictState & state)
+std::array<float, kX> toArray(const PredictState & state)
 {
     return {state.p_n, state.p_e, state.h, state.V,
             state.psi, state.h_dot, state.phi};
 }
 
-PredictState fromArray(const std::array<double, kX> & value)
+PredictState fromArray(const std::array<float, kX> & value)
 {
     return {value[0], value[1], value[2], value[3],
             value[4], value[5], value[6]};
 }
 
-std::array<double, 4> quaternionMultiply(
-    const std::array<double, 4> & lhs,
-    const std::array<double, 4> & rhs)
+std::array<float, 4> quaternionMultiply(
+    const std::array<float, 4> & lhs,
+    const std::array<float, 4> & rhs)
 {
     return {
         lhs[0] * rhs[0] - lhs[1] * rhs[1] - lhs[2] * rhs[2] - lhs[3] * rhs[3],
@@ -43,33 +40,33 @@ std::array<double, 4> quaternionMultiply(
         lhs[0] * rhs[3] + lhs[1] * rhs[2] - lhs[2] * rhs[1] + lhs[3] * rhs[0]};
 }
 
-std::array<double, 4> applyAttitudeError(
-    const std::array<double, 4> & quaternion,
+std::array<float, 4> applyAttitudeError(
+    const std::array<float, 4> & quaternion,
     std::size_t axis,
-    double angle)
+    float angle)
 {
-    std::array<double, 4> delta{std::cos(0.5 * angle), 0.0, 0.0, 0.0};
-    delta[axis + 1] = std::sin(0.5 * angle);
+    std::array<float, 4> delta{std::cos(0.5F * angle), 0.0F, 0.0F, 0.0F};
+    delta[axis + 1] = std::sin(0.5F * angle);
     auto result = quaternionMultiply(delta, quaternion);
-    const double norm = std::sqrt(result[0] * result[0] + result[1] * result[1]
+    const float norm = std::sqrt(result[0] * result[0] + result[1] * result[1]
                                 + result[2] * result[2] + result[3] * result[3]);
-    for (double & value : result) {
+    for (float & value : result) {
         value /= norm;
     }
     return result;
 }
 
 PredictState beliefMeanToPredictState(
-    const std::array<double, 4> & q,
-    const std::array<double, 3> & velocity,
-    const std::array<double, 3> & position)
+    const std::array<float, 4> & q,
+    const std::array<float, 3> & velocity,
+    const std::array<float, 3> & position)
 {
-    const double speed = std::sqrt(
+    const float speed = std::sqrt(
         velocity[0] * velocity[0] + velocity[1] * velocity[1]
         + velocity[2] * velocity[2]);
-    const double roll = std::atan2(
-        2.0 * (q[0] * q[1] + q[2] * q[3]),
-        1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]));
+    const float roll = std::atan2(
+        2.0F * (q[0] * q[1] + q[2] * q[3]),
+        1.0F - 2.0F * (q[1] * q[1] + q[2] * q[2]));
 
     return {
         position[0], position[1], -position[2], speed,
@@ -79,14 +76,14 @@ PredictState beliefMeanToPredictState(
 bool finiteState(const PredictState & state)
 {
     const auto value = toArray(state);
-    return std::all_of(value.begin(), value.end(), [](double v) { return std::isfinite(v); });
+    return std::all_of(value.begin(), value.end(), [](float v) { return std::isfinite(v); });
 }
 
-void symmetrizeAndFloor(PredictStateCovariance & covariance, double floor)
+void symmetrizeAndFloor(PredictStateCovariance & covariance, float floor)
 {
     for (std::size_t row = 0; row < kX; ++row) {
         for (std::size_t column = row + 1; column < kX; ++column) {
-            const double average = 0.5 * (
+            const float average = 0.5F * (
                 covariance[row * kX + column] + covariance[column * kX + row]);
             covariance[row * kX + column] = average;
             covariance[column * kX + row] = average;
@@ -99,7 +96,7 @@ void symmetrizeAndFloor(PredictStateCovariance & covariance, double floor)
 PositionCovariance positionCovarianceNed(const PredictStateCovariance & covariance)
 {
     PositionCovariance result{};
-    constexpr std::array<double, 3> sign{1.0, 1.0, -1.0};
+    constexpr std::array<float, 3> sign{1.0F, 1.0F, -1.0F};
     for (std::size_t row = 0; row < 3; ++row) {
         for (std::size_t column = 0; column < 3; ++column) {
             result[row * 3 + column] =
@@ -112,11 +109,11 @@ PositionCovariance positionCovarianceNed(const PredictStateCovariance & covarian
 // Evaluate T P T^T as (T P) T^T. Fixed-size scratch storage avoids allocation;
 // retain every cross-covariance, including the rectangular EKF transform.
 template<std::size_t Rows, std::size_t Columns>
-std::array<double, Rows * Rows> transformCovariance(
-    const std::array<double, Rows * Columns> & transform,
-    const std::array<double, Columns * Columns> & covariance)
+std::array<float, Rows * Rows> transformCovariance(
+    const std::array<float, Rows * Columns> & transform,
+    const std::array<float, Columns * Columns> & covariance)
 {
-    std::array<double, Rows * Columns> intermediate{};
+    std::array<float, Rows * Columns> intermediate{};
     for (std::size_t row = 0; row < Rows; ++row) {
         for (std::size_t column = 0; column < Columns; ++column) {
             for (std::size_t k = 0; k < Columns; ++k) {
@@ -126,7 +123,7 @@ std::array<double, Rows * Rows> transformCovariance(
             }
         }
     }
-    std::array<double, Rows * Rows> result{};
+    std::array<float, Rows * Rows> result{};
     for (std::size_t row = 0; row < Rows; ++row) {
         for (std::size_t column = 0; column < Rows; ++column) {
             for (std::size_t k = 0; k < Columns; ++k) {
@@ -157,33 +154,43 @@ bool TrajectoryUncertainty::initializeFromEstimatorBelief(
         return false;
     }
 
-    std::array<double, kX * kZ> jacobian{};
-    constexpr std::array<double, kZ> step{
-        1.0e-5, 1.0e-5, 1.0e-5,
-        1.0e-3, 1.0e-3, 1.0e-3,
-        1.0e-3, 1.0e-3, 1.0e-3};
-    const auto base = toArray(state);
-
-    for (std::size_t column = 0; column < kZ; ++column) {
-        auto q = belief.attitude_q;
-        auto velocity = belief.velocity_ned;
-        auto position = belief.position_ned;
-        if (column < 3) {
-            q = applyAttitudeError(q, column, step[column]);
-        } else if (column < 6) {
-            velocity[column - 3] += step[column];
-        } else {
-            position[column - 6] += step[column];
-        }
-
-        const auto perturbed = toArray(beliefMeanToPredictState(q, velocity, position));
-        for (std::size_t row = 0; row < kX; ++row) {
-            double delta = perturbed[row] - base[row];
-            if (row == 4 || row == 6) {
-                delta = wrapAngle(delta);
-            }
-            jacobian[row * kZ + column] = delta / step[column];
-        }
+    std::array<float, kX * kZ> jacobian{};
+    // Position maps exactly from NED to north/east/altitude, even far from home.
+    jacobian[0 * kZ + 6] = 1.0F;
+    jacobian[1 * kZ + 7] = 1.0F;
+    jacobian[2 * kZ + 8] = -1.0F;
+    jacobian[5 * kZ + 5] = -1.0F;
+    const auto & velocity = belief.velocity_ned;
+    const float horizontal_squared = velocity[0] * velocity[0] + velocity[1] * velocity[1];
+    // Retain the one-sided estimator velocity probes, including at hover.
+    // Rationalizing the speed difference avoids subtracting nearly equal speeds.
+    constexpr float velocity_step = 1.0e-3F;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        auto v = velocity;
+        v[axis] += velocity_step;
+        const float speed = std::hypot(v[0], v[1], v[2]);
+        jacobian[3 * kZ + 3 + axis] = (2.0F * velocity[axis] + velocity_step)
+            / (speed + state.V);
+    }
+    for (std::size_t axis = 0; axis < 2; ++axis) {
+        auto v = velocity;
+        v[axis] += velocity_step;
+        // atan2(cross,dot) gives the course change directly. At zero horizontal
+        // speed use the estimator's atan2 convention for the undefined course.
+        const float cross = (axis == 0 ? -velocity[1] : velocity[0]) * velocity_step;
+        const float dot = horizontal_squared + velocity[axis] * velocity_step;
+        const float angle = (horizontal_squared == 0.0F || (v[0] == 0.0F && v[1] == 0.0F))
+            ? wrapAngle(std::atan2(v[1], v[0]) - state.psi) : std::atan2(cross, dot);
+        jacobian[4 * kZ + 3 + axis] = angle / velocity_step;
+    }
+    constexpr float angle_step = 1.0e-3F;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const auto roll = [&](float step) {
+            return beliefMeanToPredictState(
+                applyAttitudeError(belief.attitude_q, axis, step), velocity, belief.position_ned).phi;
+        };
+        jacobian[6 * kZ + axis] = wrapAngle(roll(angle_step) - roll(-angle_step))
+            / (2.0F * angle_step);
     }
 
     covariance = transformCovariance<kX, kZ>(jacobian, belief.covariance);
@@ -195,17 +202,17 @@ bool TrajectoryUncertainty::initializeFromEstimatorBelief(
 bool TrajectoryUncertainty::propagateOneStep(
     const TrajectoryPredict & predictor,
     const PredictInput & input,
-    double dt,
+    float dt,
     PredictState & state,
     PredictStateCovariance & covariance) const
 {
-    if (!(dt > 0.0) || !finiteState(state)) {
+    if (!(dt > 0.0F) || !finiteState(state)) {
         return false;
     }
 
     const PredictState next = predictor.stepRK4(state, input, dt);
     if (!propagateCovarianceOneStep(
-            predictor, input, dt, state, next, covariance)) {
+            predictor, input, dt, state, covariance)) {
         return false;
     }
     state = next;
@@ -215,34 +222,37 @@ bool TrajectoryUncertainty::propagateOneStep(
 bool TrajectoryUncertainty::propagateCovarianceOneStep(
     const TrajectoryPredict & predictor,
     const PredictInput & input,
-    double dt,
+    float dt,
     const PredictState & linearization_state,
-    const PredictState & predicted_next_state,
     PredictStateCovariance & covariance) const
 {
-    if (!(dt > 0.0) || !finiteState(linearization_state)
-        || !finiteState(predicted_next_state)
+    if (!(dt > 0.0F) || !finiteState(linearization_state)
         || !covarianceIsFiniteAndPsd(covariance)) {
         return false;
     }
 
-    const auto next_array = toArray(predicted_next_state);
-    const auto state_array = toArray(linearization_state);
-    std::array<double, kX * kX> transition{};
-
-    for (std::size_t column = 0; column < kX; ++column) {
+    // The dynamics depend on altitude error and are invariant to a shift of
+    // origin. Differentiate locally to preserve small displacements in float32.
+    PredictState local = linearization_state;
+    local.p_n = local.p_e = local.h = 0.0F;
+    local.phi_setpoint = std::isfinite(local.phi_setpoint) ? local.phi_setpoint : local.phi;
+    PredictInput local_input = input;
+    local_input.h_cmd -= linearization_state.h;
+    const auto next_array = toArray(predictor.stepRK4(local, local_input, dt));
+    const auto state_array = toArray(local);
+    std::array<float, kX * kX> transition{};
+    transition[0 * kX + 0] = 1.0F;
+    transition[1 * kX + 1] = 1.0F;
+    for (std::size_t column = 2; column < kX; ++column) {
         auto perturbed_array = state_array;
-        const double step = m_params.finite_difference_step[column];
-        perturbed_array[column] += step;
+        perturbed_array[column] += m_params.finite_difference_step[column];
+        const float step = perturbed_array[column] - state_array[column];
         auto perturbed_state = fromArray(perturbed_array);
-        // The command-filter state is conditioned on the input history. Do not
-        // reset it to perturbed actual roll while forming the 7x7 Jacobian.
-        perturbed_state.phi_setpoint = std::isfinite(linearization_state.phi_setpoint)
-            ? linearization_state.phi_setpoint : linearization_state.phi;
+        perturbed_state.phi_setpoint = local.phi_setpoint;
         const auto perturbed_next = toArray(
-            predictor.stepRK4(perturbed_state, input, dt));
+            predictor.stepRK4(perturbed_state, local_input, dt));
         for (std::size_t row = 0; row < kX; ++row) {
-            double delta = perturbed_next[row] - next_array[row];
+            float delta = perturbed_next[row] - next_array[row];
             if (row == 4 || row == 6) {
                 delta = wrapAngle(delta);
             }
@@ -264,14 +274,14 @@ bool TrajectoryUncertainty::propagateCovarianceOneStep(
 bool TrajectoryUncertainty::compensateFusionHorizonDelay(
     const TrajectoryPredict & predictor,
     const PredictInput & input,
-    double delay_s,
+    float delay_s,
     PredictState & state,
     PredictStateCovariance & covariance) const
 {
-    if (!std::isfinite(delay_s) || delay_s < 0.0 || delay_s > 1.0) {
+    if (!std::isfinite(delay_s) || delay_s < 0.0F || delay_s > 1.0F) {
         return false;
     }
-    if (delay_s < 1.0e-6) {
+    if (delay_s < 1.0e-6F) {
         return true;
     }
     return propagateOneStep(predictor, input, delay_s, state, covariance);
@@ -282,7 +292,7 @@ bool TrajectoryUncertainty::propagate(
     const PredictState & initial_state,
     const PredictStateCovariance & initial_covariance,
     const PredictionInputTrajectory & inputs,
-    double dt,
+    float dt,
     TrajectoryCone & cone) const
 {
     PredictState state = initial_state;
@@ -291,13 +301,13 @@ bool TrajectoryUncertainty::propagate(
         return false;
     }
 
-    cone[0] = {0.0, state, covariance, positionCovarianceNed(covariance)};
+    cone[0] = {0.0F, state, covariance, positionCovarianceNed(covariance)};
     for (std::size_t index = 0; index < kTrajectoryIntervalCount; ++index) {
         if (!propagateOneStep(predictor, inputs[index], dt, state, covariance)) {
             return false;
         }
         cone[index + 1] = {
-            static_cast<double>(index + 1) * dt,
+            static_cast<float>(index + 1) * dt,
             state,
             covariance,
             positionCovarianceNed(covariance)};
@@ -310,17 +320,17 @@ bool TrajectoryUncertainty::propagateAlongMean(
     const PredictionMeanTrajectory & mean_trajectory,
     const PredictStateCovariance & initial_covariance,
     const PredictionInputTrajectory & inputs,
-    double dt,
+    float dt,
     TrajectoryCone & cone) const
 {
     PredictStateCovariance covariance = initial_covariance;
-    if (!(dt > 0.0) || !finiteState(mean_trajectory.front())
+    if (!(dt > 0.0F) || !finiteState(mean_trajectory.front())
         || !covarianceIsFiniteAndPsd(covariance)) {
         return false;
     }
 
     cone[0] = {
-        0.0,
+        0.0F,
         mean_trajectory[0],
         covariance,
         positionCovarianceNed(covariance)};
@@ -330,19 +340,16 @@ bool TrajectoryUncertainty::propagateAlongMean(
         if (!finiteState(current_mean) || !finiteState(next_mean)) {
             return false;
         }
-        const PredictState predicted_next =
-            predictor.stepRK4(current_mean, inputs[index], dt);
         if (!propagateCovarianceOneStep(
                 predictor,
                 inputs[index],
                 dt,
                 current_mean,
-                predicted_next,
                 covariance)) {
             return false;
         }
         cone[index + 1] = {
-            static_cast<double>(index + 1) * dt,
+            static_cast<float>(index + 1) * dt,
             next_mean,
             covariance,
             positionCovarianceNed(covariance)};
@@ -352,17 +359,17 @@ bool TrajectoryUncertainty::propagateAlongMean(
 
 bool TrajectoryUncertainty::covarianceIsFiniteAndPsd(
     const PredictStateCovariance & covariance,
-    double tolerance)
+    float tolerance)
 {
-    std::array<double, kX * kX> lower{};
+    std::array<float, kX * kX> lower{};
     for (std::size_t row = 0; row < kX; ++row) {
         for (std::size_t column = 0; column <= row; ++column) {
-            const double symmetric_value = 0.5 * (
+            const float symmetric_value = 0.5F * (
                 covariance[row * kX + column] + covariance[column * kX + row]);
             if (!std::isfinite(symmetric_value)) {
                 return false;
             }
-            double sum = symmetric_value;
+            float sum = symmetric_value;
             for (std::size_t k = 0; k < column; ++k) {
                 sum -= lower[row * kX + k] * lower[column * kX + k];
             }

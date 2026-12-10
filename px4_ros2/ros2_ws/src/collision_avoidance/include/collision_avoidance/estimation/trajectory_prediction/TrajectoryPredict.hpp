@@ -1,7 +1,7 @@
 #pragma once
 
 /* ════════════════════════════════════════════════════════════════════
-   TrajectoryPredict.hpp — 7-state Beard-McLain (2012) 식 (9.19) 정형
+   TrajectoryPredict.hpp — 7-state coordinated-turn
                            reduced-order guidance model 의 RK4 예측기
 
    2026-05-13 마이그레이션: trajectory_prediction 패키지에서 본 위치로 이동.
@@ -17,13 +17,13 @@
    Reference:
      Beard, R. W., & McLain, T. W. (2012).
      "Small Unmanned Aircraft: Theory and Practice", Princeton University Press.
-     Equation (9.19) — reduced-order guidance model.
+     Chapter 9 — reduced-order guidance models.
 
    Implementation note (interface vs internal model split):
      - External input (PredictInput) accepts a_lat_cmd [m/s²]
        → matches types::FwSetpoint::lateral_acceleration.
      - Internal state and ODE use phi (roll angle) as state variable
-       and phi_cmd as control, following Beard-McLain (9.19) exactly.
+       and a rate-limited roll setpoint as control.
      - atan2(a_lat_cmd, g) is the requested target. The deterministic roll
        setpoint slews toward it before the first-order aircraft response.
      - Altitude channel: PD form reduced to 1st-order lag (b_h = 0).
@@ -70,11 +70,11 @@ public:
        호출자가 매 step 마다 다른 u 를 쓰고 싶으면 직접 stepRK4 를 N 회 호출. */
     PredictState stepRK4(const PredictState & x,
                          const PredictInput & u,
-                         double dt) const;
+                         float dt) const;
 
     // Shared by rollout and published-command history; no additional delay.
-    double rollSetpointAfter(double initial_roll_setpoint,
-                             const PredictInput & input, double dt) const;
+    float rollSetpointAfter(float initial_roll_setpoint,
+                             const PredictInput & input, float dt) const;
 
     /* ── 다중 step 예측 (zero-order hold) ────────────────────────────
        out_traj[0]   = x0  (입력 그대로)
@@ -84,7 +84,7 @@ public:
     template <std::size_t N_STEPS>
     void predict(const PredictState & x0,
                  const PredictInput & u_zoh,
-                 double dt,
+                 float dt,
                  std::array<PredictState, N_STEPS> & out_traj) const
     {
         static_assert(N_STEPS >= 1, "N_STEPS must be >= 1");
@@ -126,8 +126,8 @@ public:
          TrajectorySample s = predictor.extractKeySamples(traj);
          // s.pos_t0, s.vel_t0, s.pos_t15, ..., s.pos_t45, s.vel_t45 사용 */
     template <std::size_t N_STEPS>
-    TrajectorySample extractKeySamples(
-        const std::array<PredictState, N_STEPS> & trajectory) const
+    static TrajectorySample extractKeySamples(
+        const std::array<PredictState, N_STEPS> & trajectory)
     {
         static_assert(N_STEPS > kSampleIdx_t45,
                       "N_STEPS must be greater than kSampleIdx_t45 (=45). "
@@ -146,10 +146,10 @@ private:
        phi_cmd 로 변환한 결과. RK4 4 stages 에서 같은 값 재사용 (ZOH 가정).
        evaluateODE 가 받는 입력 타입. */
     struct InternalInput {
-        double V_cmd;
-        double h_cmd;         /* [m] — h_cmd 그대로 전달 (NaN guard 는 stepRK4 안에서) */
-        double h_dot_cmd;
-        double phi_cmd;       /* [rad] — atan2(a_lat_cmd, g) */
+        float V_cmd;
+        float h_cmd;         /* [m] — h_cmd 그대로 전달 (NaN guard 는 stepRK4 안에서) */
+        float h_dot_cmd;
+        float phi_cmd;       /* [rad] — atan2(a_lat_cmd, g) */
     };
 
     /* §2.3 — 7개 ODE 평가. saturation 은 호출자가 미리 적용해서 넣어야 함. */
@@ -166,9 +166,9 @@ private:
     /* ── extractKeySamples 의 private helper ──
        단일 PredictState 에서 (pos, vel) 추출.
        out_vel == nullptr 이면 *위치만* 추출 (vel 계산 skip → cos/sin/sqrt 절약). */
-    void extractAt(const PredictState & x,
+    static void extractAt(const PredictState & x,
                    Vec3 & out_pos,
-                   Vec3 * out_vel) const;
+                   Vec3 * out_vel);
 
     PredictParams m_params;   /* rt_thread 시작 후 변경 금지 */
 };

@@ -16,7 +16,7 @@ ce::ReceivedTrajectoryIntent linearIntent(
     std::uint64_t source_timestamp_us,
     std::uint64_t selection_epoch,
     std::uint8_t candidate_id,
-    double east_m)
+    float east_m)
 {
     ce::ReceivedTrajectoryIntent intent{};
     intent.source_timestamp_us = source_timestamp_us;
@@ -31,10 +31,10 @@ ce::ReceivedTrajectoryIntent linearIntent(
     intent.candidate_input.a_lat_cmd = 0.0;
     for (std::size_t sample = 0; sample < ce::kTrajectoryPointCount;
          ++sample) {
-        const double time_s = static_cast<double>(sample)
+        const float time_s = static_cast<double>(sample)
             * ce::kTrajectoryIntentStepSeconds;
         const ce::PredictState state{
-            20.0 * time_s, east_m, 100.0, 20.0, 0.0, 0.0, 0.0};
+            20.0F * time_s, east_m, 100.0, 20.0, 0.0, 0.0, 0.0};
         intent.reconstructed_mean[sample] = state;
         intent.cone[sample].time_offset_s = time_s;
         intent.cone[sample].mean = state;

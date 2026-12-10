@@ -35,6 +35,8 @@
    ═══════════════════════════════════════════════════════════════ */
 
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/u_int8.hpp>
+#include <collision_avoidance/formation/PeerTrack.hpp>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -56,6 +58,7 @@
 #include <collision_avoidance/common/GlobalTypes.hpp>
 #include <collision_avoidance/guidance/FlockingGuidance.hpp>
 #include <collision_avoidance/guidance/PointConvergenceGuidance.hpp>
+#include <collision_avoidance/guidance/LeaderFollowerGuidance.hpp>
 #include <collision_avoidance/selection/ManeuverSelectionWorker.hpp>
 #include <collision_avoidance/selection/ManeuverSelectionWorker.hpp>
 #include <ostream>
@@ -73,6 +76,12 @@ public:
 
     void setManeuverSelectionDecision(
         const collision_avoidance::selection::ManeuverSelectionDecision & decision);
+
+    void observePeerIntent(int peer, const collision_avoidance::estimation::TrajectoryIntentPacket & packet);
+    void setPeerPredictorParams(const collision_avoidance::estimation::PredictParams & params)
+    {
+        m_peer_predictor.setParams(params);
+    }
 
     void setCollisionAvoidanceShadowOnly(bool shadow_only)
     {
@@ -118,6 +127,7 @@ private:
     void rt_loop();
     bool avoidanceOverrideRequested() const;
     void publishAvoidanceSetpoint();
+    float protectedEas(float raw_eas, float lateral_acceleration) const;
     void traceSetpoint(std::uint64_t begin_wall_ns, std::uint64_t begin_steady_ns,
                        bool avoidance, float lateral_acceleration,
                        float ground_speed, float eas);
@@ -145,7 +155,24 @@ private:
     /* ── mt: 콜백이 채우는 누적 상태 ── */
     std::array<collision_avoidance::types::ControlState,
                collision_avoidance::types::kMaxAgents> m_state_for_control_mt{};
+    std::array<collision_avoidance::formation::PeerTrack, collision_avoidance::types::kMaxAgents> m_peer_tracks_mt{};
+    collision_avoidance::estimation::TrajectoryPredict m_peer_predictor{collision_avoidance::estimation::PredictParams{}};
+    std::uint64_t m_self_sample_us{}, m_first_self_sample_us{};
     collision_avoidance::types::AgentUpdateFlags m_agent_updated_mt{};
+    void queueFormationSnapshot();
+    using OrbitPhase = collision_avoidance::guidance::OrbitPhase;
+    void publishOrbitPhase(OrbitPhase phase);
+    std::optional<collision_avoidance::guidance::ThreeLapMission> m_three_lap_leader_mt;
+    rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr m_orbit_phase_pub;
+    rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr m_orbit_phase_sub;
+    std::atomic<OrbitPhase> m_orbit_phase_mt2rt{OrbitPhase::Cruise};
+    bool m_orbit_mission_active_mt{false};
+    rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr m_sweep_ready_pub;
+    std::array<rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr,4> m_sweep_ready_subs;
+    std::array<bool,4> m_sweep_ready{};
+    bool m_sweep_mode{};
+    bool m_project_rejoin{};
+    std::atomic<bool> m_rejoining_mt2rt{false};
 
     /* ── mt → rt: swarm snapshot 채널 ── */
     collision_avoidance::types::ControlInputQueue m_input_queue_mt2rt{};
@@ -155,6 +182,7 @@ private:
     std::unique_ptr<FlockingGuidance> m_flocking;
     std::unique_ptr<collision_avoidance::guidance::PointConvergenceGuidance>
         m_point_convergence;
+    std::unique_ptr<collision_avoidance::guidance::LeaderFollowerGuidance> m_leader_follower;
     bool m_point_convergence_test_mode{false};
 
     /* ── mt: rt_thread 핸들 ── */
@@ -178,9 +206,12 @@ private:
 
     /* ── immutable after Executor 주입 (활성화 전에 한 번만 set) ── */
     float m_cruise_altitude_amsl{NAN};
+    bool m_orbit_override_published_mt{};
     float m_initial_course{0.f};
     float m_initial_ground_speed{15.f};
     float m_minimum_level_eas{12.f};
+    float m_maximum_eas{25.f};
+    float m_orbit_measured_bank_min_eas_mt{NAN};
     float m_gravity{9.80665f};
 
     /* ── mt: 고도 P-제어 ── */
@@ -206,5 +237,5 @@ private:
         ManeuverSelectionPublishedSetpointSnapshot &)>
         m_published_setpoint_callback_mt;
     void recordPublishedSetpoint(float ground_speed, float lateral_acceleration,
-                                 bool valid);
+                                 bool valid, bool avoidance = false);
 };

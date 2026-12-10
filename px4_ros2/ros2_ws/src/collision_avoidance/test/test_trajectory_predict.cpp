@@ -71,7 +71,7 @@ PredictParams defaultParams() {
     return PredictParams{};   /* 헤더의 기본값 그대로 (tau_V=4, tau_hdot=2, tau_a=0.5 ...) */
 }
 
-PredictState calmInit(double V_init = 18.0) {
+PredictState calmInit(float V_init = 18.0F) {
     /* (p_n, p_e, h, V, psi, h_dot, phi) — 마지막 phi=0 (PATCH) */
     return PredictState{0.0, 0.0, 100.0, V_init, 0.0, 0.0, 0.0};
 }
@@ -160,7 +160,7 @@ TEST(Accuracy, RollRateSaturationMatchesPx4Limit)
     };
 
     const auto next = pred.stepRK4(x, u, 0.1);
-    EXPECT_NEAR(next.phi, -6.0 * deg_to_rad, 1.0e-12);
+    EXPECT_FLOAT_EQ(next.phi, static_cast<float>(-6.0 * deg_to_rad));
 }
 
 /* The rate clamp must not alter a small roll response whose first-order rate
@@ -193,13 +193,13 @@ TEST(Accuracy, CalibratedBankDragIsSymmetricAndVanishesInStraightFlight)
     PredictParams params;
     params.bank_drag_mps2 = 0.38;
     TrajectoryPredict predictor(params);
-    for (const double bank : {-0.6, 0.0, 0.6}) {
+    for (const float bank : {-0.6F, 0.0F, 0.6F}) {
         PredictState state{0, 0, 10, 20, 0, 0, bank, bank};
-        PredictInput input{20, 10, 0, 9.80665 * std::tan(bank)};
+        PredictInput input{20, 10, 0, 9.80665F * std::tan(bank)};
         const auto next = predictor.stepRK4(state, input, 0.1);
         const double loss = params.bank_drag_mps2 * std::pow(std::tan(bank), 2)
             * params.tau_V * (1.0 - std::exp(-0.1 / params.tau_V));
-        EXPECT_NEAR(next.V, 20.0 - loss, 1.0e-8);
+        EXPECT_FLOAT_EQ(next.V, static_cast<float>(20.0 - loss));
     }
 }
 
@@ -214,7 +214,7 @@ TEST(Accuracy, RollSetpointRampAndInnerLagAreDistinct)
     const double rate = params.phi_setpoint_rate_max;
     // Exact first-order response to a ramp, before either limit saturates.
     const double expected = rate*(.1-params.tau_phi*(1-std::exp(-.1/params.tau_phi)));
-    EXPECT_NEAR(next.phi_setpoint, rate*.1, 1e-12);
+    EXPECT_FLOAT_EQ(next.phi_setpoint, static_cast<float>(rate*.1));
     // RK4's fourth-order exponential polynomial: first omitted alternating
     // term bounds the one-step ramp-response error (dt/tau < 1).
     const double rk4_error_bound = rate*std::pow(.1,5)
@@ -223,7 +223,7 @@ TEST(Accuracy, RollSetpointRampAndInnerLagAreDistinct)
     EXPECT_GT(next.phi, 0.0); // It turns during the ramp, not after a fixed wait.
     EXPECT_LT(next.phi, next.phi_setpoint);
     auto advanced = pred.stepRK4(next, u, .1);
-    EXPECT_NEAR(advanced.phi_setpoint, rate*.2, 1e-12);
+    EXPECT_FLOAT_EQ(advanced.phi_setpoint, static_cast<float>(rate*.2));
 }
 
 TEST(Accuracy, RollSlewCornerMatchesFineIntegrationAndReversal)
@@ -236,7 +236,7 @@ TEST(Accuracy, RollSlewCornerMatchesFineIntegrationAndReversal)
     auto coarse=x, fine=x;
     for (int k=0;k<10;++k) coarse=pred.stepRK4(coarse,u,.1);
     for (int k=0;k<1000;++k) fine=pred.stepRK4(fine,u,.001);
-    EXPECT_NEAR(coarse.phi_setpoint, -50.0*M_PI/180.0, 1e-12);
+    EXPECT_FLOAT_EQ(coarse.phi_setpoint, static_cast<float>(-50.0*M_PI/180.0));
     EXPECT_NEAR(coarse.phi,fine.phi,1e-4);
     EXPECT_NEAR(coarse.psi,fine.psi,1e-4);
 }
@@ -360,7 +360,7 @@ TEST(PhiBased, AlatPhiEquivalenceAtSteadyState)
     TrajectoryPredict pred(params);
 
     /* 다양한 a_lat_cmd 에 대해 정상상태 phi 검증 */
-    for (double a_lat_cmd : {1.0, 2.0, 4.0, 6.0, 8.0}) {
+    for (float a_lat_cmd : {1.0F, 2.0F, 4.0F, 6.0F, 8.0F}) {
         PredictInput u{18.0, std::nan(""), 0.0, a_lat_cmd};
         auto x = calmInit(18.0);
         for (int i = 0; i < 600; ++i) x = pred.stepRK4(x, u, 0.05);   /* 30s */

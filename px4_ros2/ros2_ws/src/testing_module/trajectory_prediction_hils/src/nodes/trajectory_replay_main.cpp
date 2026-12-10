@@ -176,7 +176,7 @@ int main(int argc, char * argv[])
         "max_roll_rate_deg_per_s").as_double() * std::acos(-1.0) / 180.0;
     pp.b_h         = node->get_parameter("b_h").as_double();       /* ★ 본 작업: altitude P 게인 */
     /* ★ 본 작업: h_cmd 의 baseline 위 offset. predict 람다가 capture 해서 사용. */
-    const double alt_offset = node->get_parameter("alt_offset").as_double();
+    const float alt_offset = node->get_parameter("alt_offset").as_double();
     pp.V_min       = limits.airspeed_min;
     pp.V_max       = limits.airspeed_max;
     /* climb / sink 비대칭 → 보수적으로 min(climb, |sink|) 사용. plan TODO(question)#3. */
@@ -192,18 +192,18 @@ int main(int argc, char * argv[])
 
     UncertaintyParams uncertainty_params;
     uncertainty_params.process_noise_diagonal = {
-        node->get_parameter("uncertainty.q_pn").as_double(),
-        node->get_parameter("uncertainty.q_pe").as_double(),
-        node->get_parameter("uncertainty.q_h").as_double(),
-        node->get_parameter("uncertainty.q_v").as_double(),
-        node->get_parameter("uncertainty.q_psi").as_double(),
-        node->get_parameter("uncertainty.q_hdot").as_double(),
-        node->get_parameter("uncertainty.q_phi").as_double()};
-    const double q_scale = node->get_parameter("uncertainty.q_scale").as_double();
+        static_cast<float>(node->get_parameter("uncertainty.q_pn").as_double()),
+        static_cast<float>(node->get_parameter("uncertainty.q_pe").as_double()),
+        static_cast<float>(node->get_parameter("uncertainty.q_h").as_double()),
+        static_cast<float>(node->get_parameter("uncertainty.q_v").as_double()),
+        static_cast<float>(node->get_parameter("uncertainty.q_psi").as_double()),
+        static_cast<float>(node->get_parameter("uncertainty.q_hdot").as_double()),
+        static_cast<float>(node->get_parameter("uncertainty.q_phi").as_double())};
+    const float q_scale = static_cast<float>(node->get_parameter("uncertainty.q_scale").as_double());
     if (!std::isfinite(q_scale) || q_scale < 0.0 || q_scale > 100.0) {
         throw std::runtime_error("uncertainty.q_scale must be in [0, 100]");
     }
-    for (double & value : uncertainty_params.process_noise_diagonal) {
+    for (float & value : uncertainty_params.process_noise_diagonal) {
         value *= q_scale;
     }
     const double estimator_output_delay_s =
@@ -226,7 +226,7 @@ int main(int argc, char * argv[])
         std::make_shared<TrajectoryLogger::PredictedTrajectory>();
     auto prediction_inputs = std::make_shared<PredictionInputTrajectory>();
 
-    const double dt = 1.0 / predict_rate;
+    const float dt = static_cast<float>(1.0 / predict_rate);
     RCLCPP_INFO(node->get_logger(),
         "[main] Predictor: endpoint=%.2fs rate=%.1fHz call=%.1fHz "
         "(N=%zu dt=%.3fs tau_V=%.2f tau_hdot=%.2f tau_phi=%.2f b_h=%.3f)",
@@ -326,10 +326,10 @@ int main(int argc, char * argv[])
                이라 vn/ve/vd 와 시점·정밀도 inconsistency (0.03 m/s) 발생.
                7-state predictor 는 ground kinematics 를 사용하고 wind 는 PX4 경계의
                EAS feed-forward 에만 반영한다. 따라서 x0 는 EKF ground state 로 둔다. */
-            const double V_mag = std::sqrt(
-                static_cast<double>(m.vn) * m.vn +
-                static_cast<double>(m.ve) * m.ve +
-                static_cast<double>(m.vd) * m.vd);
+            const float V_mag = std::sqrt(
+                m.vn * m.vn +
+                m.ve * m.ve +
+                m.vd * m.vd);
             PredictState x0;
             x0.p_n   = m.x;
             x0.p_e   = m.y;
@@ -347,16 +347,16 @@ int main(int argc, char * argv[])
 
             /* baseline altitude — Replay 가 onActivate 시점 alt 캡처해서 logger 에 push.
                NaN 이면 stepRK4 의 h_cmd NaN guard 가 x.h 로 fallback. */
-            const double baseline_alt = logger->getBaselineAlt();
+            const float baseline_alt = logger->getBaselineAlt();
 
             const bool replay_active = std::isfinite(t_now)
                 && !sp.is_fallback
                 && std::isfinite(sp.V)
                 && std::isfinite(sp.h_dot)
                 && std::isfinite(sp.a_lat);
-            const double h_cmd = replay_active
+            const float h_cmd = replay_active
                 ? (std::isfinite(baseline_alt) ? baseline_alt + alt_offset : x0.h)
-                : std::nan("");
+                : std::nanf("");
             const PredictInput u_zoh{V_safe, h_cmd, h_dot_safe, a_lat_safe};
             prediction_inputs->fill(u_zoh);
             predictor->predict<TrajectoryLogger::kPredictHorizon>(

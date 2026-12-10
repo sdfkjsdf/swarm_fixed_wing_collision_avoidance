@@ -69,6 +69,8 @@ struct ManeuverCombinationEvaluatorParams
     // Kept separate from MASD uncertainty; production wires this to DSD.
     double positive_margin_reference_m{10.0};
     double maximum_lateral_acceleration_mps2{11.68711036881401};
+    // Minimize signed separation across aligned samples, including uncertainty.
+    bool full_horizon_ad_enabled{false};
 };
 
 struct BarrierDirectionEvaluation
@@ -126,6 +128,10 @@ struct CombinationEvaluation
     double pmr_m{std::numeric_limits<double>::quiet_NaN()};
     double pmr_time_offset_s{std::numeric_limits<double>::quiet_NaN()};
     std::uint64_t pmr_timestamp_us{0};
+    // Geometric PMR stays above. MASD and U95 below are paired with this
+    // critical range, which can occur later than the closest mean approach.
+    double ad_range_m{std::numeric_limits<double>::quiet_NaN()};
+    double ad_time_offset_s{std::numeric_limits<double>::quiet_NaN()};
     double aircraft_size_margin_m{std::numeric_limits<double>::quiet_NaN()};
     double desired_separation_distance_m{
         std::numeric_limits<double>::quiet_NaN()};

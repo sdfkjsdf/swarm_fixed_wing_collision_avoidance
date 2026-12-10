@@ -18,7 +18,7 @@ BeliefConePublisher::BeliefConePublisher(
     std::string topic_namespace_prefix,
     std::shared_ptr<collision_avoidance::estimation::TrajectoryPredict> predictor,
     const collision_avoidance::estimation::UncertaintyParams & uncertainty_params,
-    double estimator_output_delay_s)
+    float estimator_output_delay_s)
 : m_node(node),
   m_predictor(std::move(predictor)),
   m_uncertainty(uncertainty_params),
@@ -47,7 +47,7 @@ BeliefConePublisher::BeliefConePublisher(
 
 bool BeliefConePublisher::publish(
     const collision_avoidance::estimation::PredictionInputTrajectory & inputs,
-    double dt,
+    float dt,
     PropagationSnapshot * snapshot,
     std::uint64_t trim_end_timestamp)
 {
@@ -75,17 +75,17 @@ bool BeliefConePublisher::publish(
 
     const std::uint64_t delay_us = source.timestamp >= source.timestamp_sample
         ? source.timestamp - source.timestamp_sample : 0;
-    const double timestamp_delay_s = static_cast<double>(delay_us) * 1.0e-6;
-    const double delay_s = timestamp_delay_s + m_estimator_output_delay_s;
-    message.source_delay_s = static_cast<float>(delay_s);
+    const float timestamp_delay_s = static_cast<float>(delay_us) * 1.0e-6F;
+    const float delay_s = timestamp_delay_s + m_estimator_output_delay_s;
+    message.source_delay_s = delay_s;
 
     for (std::size_t interval = 0; interval < kTrajectoryIntervalCount; ++interval) {
         const auto & input = inputs[interval];
         const std::size_t base = interval * 4;
-        message.prediction_inputs[base] = static_cast<float>(input.V_cmd);
-        message.prediction_inputs[base + 1] = static_cast<float>(input.h_cmd);
-        message.prediction_inputs[base + 2] = static_cast<float>(input.h_dot_cmd);
-        message.prediction_inputs[base + 3] = static_cast<float>(input.a_lat_cmd);
+        message.prediction_inputs[base] = input.V_cmd;
+        message.prediction_inputs[base + 1] = input.h_cmd;
+        message.prediction_inputs[base + 2] = input.h_dot_cmd;
+        message.prediction_inputs[base + 3] = input.a_lat_cmd;
     }
 
     if (!source.valid || delay_s > 1.0) {
@@ -101,7 +101,7 @@ bool BeliefConePublisher::publish(
     std::size_t packed_index = 0;
     for (std::size_t row = 0; row < kEstimatorBeliefDimension; ++row) {
         for (std::size_t column = row; column < kEstimatorBeliefDimension; ++column) {
-            const double value = source.covariance_upper_triangle[packed_index++];
+            const float value = source.covariance_upper_triangle[packed_index++];
             belief.covariance[row * kEstimatorBeliefDimension + column] = value;
             belief.covariance[column * kEstimatorBeliefDimension + row] = value;
         }
@@ -111,18 +111,18 @@ bool BeliefConePublisher::publish(
     PredictStateCovariance covariance;
     TrajectoryCone cone;
     bool valid = m_uncertainty.initializeFromEstimatorBelief(belief, state, covariance);
-    double maneuver_delay_s = delay_s;
+    float maneuver_delay_s = delay_s;
     if (valid && trim_end_timestamp != 0) {
         // The fixed-input test holds straight trim until the first applied
         // maneuver command. Reconstruct the roll setpoint at the fusion time.
-        const double maneuver_age_s =
-            static_cast<double>(source.timestamp - trim_end_timestamp) * 1.0e-6;
+        const float maneuver_age_s =
+            static_cast<float>(source.timestamp - trim_end_timestamp) * 1.0e-6F;
         maneuver_delay_s = std::min(delay_s, maneuver_age_s);
         state.phi_setpoint = m_predictor->rollSetpointAfter(
-            0.0, inputs.front(), std::max(0.0, maneuver_age_s - delay_s));
+            0.0, inputs.front(), std::max(0.0F, maneuver_age_s - delay_s));
         auto trim = inputs.front();
         trim.a_lat_cmd = 0.0;
-        trim.h_cmd = std::numeric_limits<double>::quiet_NaN();
+        trim.h_cmd = std::numeric_limits<float>::quiet_NaN();
         valid = m_uncertainty.compensateFusionHorizonDelay(
             *m_predictor, trim, delay_s - maneuver_delay_s, state, covariance);
     }
@@ -133,16 +133,16 @@ bool BeliefConePublisher::publish(
 
     if (valid) {
         for (std::size_t point = 0; point < kTrajectoryPointCount; ++point) {
-            message.time_offset_s[point] = static_cast<float>(cone[point].time_offset_s);
+            message.time_offset_s[point] = cone[point].time_offset_s;
             const std::size_t position_base = point * 3;
-            message.mean_position_ned[position_base] = static_cast<float>(cone[point].mean.p_n);
-            message.mean_position_ned[position_base + 1] = static_cast<float>(cone[point].mean.p_e);
-            message.mean_position_ned[position_base + 2] = static_cast<float>(-cone[point].mean.h);
+            message.mean_position_ned[position_base] = cone[point].mean.p_n;
+            message.mean_position_ned[position_base + 1] = cone[point].mean.p_e;
+            message.mean_position_ned[position_base + 2] = -cone[point].mean.h;
 
             const std::size_t covariance_base = point * 9;
             for (std::size_t entry = 0; entry < 9; ++entry) {
                 message.position_covariance_ned[covariance_base + entry] =
-                    static_cast<float>(cone[point].position_covariance_ned[entry]);
+                    cone[point].position_covariance_ned[entry];
             }
         }
         message.valid = true;

@@ -75,8 +75,11 @@ TEST(TrajectoryUncertainty, HoldsCommandFilterFixedInFlightStateJacobian)
     covariance[48]=.0001;
     ce::PredictInput input{20,100,0,-5};
     ASSERT_TRUE(uncertainty.compensateFusionHorizonDelay(predictor,input,.1,state,covariance));
-    EXPECT_NEAR(covariance[48],.0001*std::exp(-.2/params.tau_phi),2e-9);
-    EXPECT_NEAR(state.phi_setpoint,.4-params.phi_setpoint_rate_max*.1,1e-12);
+    // The discrete RK4 sensitivity for the unsaturated first-order roll loop.
+    const double z = -.1 / params.tau_phi;
+    const double gain = 1 + z * (1 + z / 2 * (1 + z / 3 * (1 + z / 4)));
+    EXPECT_NEAR(covariance[48], .0001*gain*gain, 2e-9);
+    EXPECT_FLOAT_EQ(state.phi_setpoint,.4F-params.phi_setpoint_rate_max*.1F);
 }
 
 TEST(TrajectoryUncertainty, ImplicitSeedIsConditionedOnTheUnperturbedMean)
@@ -100,56 +103,60 @@ TEST(TrajectoryUncertainty, DenseCovarianceMatchesDirectQuadraticFormOverFullHor
     // the slow four-loop expression here only, never on a runtime path.
     constexpr std::size_t n = ce::kPredictStateDimension;
     const auto as_array = [](const ce::PredictState & x) {
-        return std::array<double, n>{x.p_n,x.p_e,x.h,x.V,x.psi,x.h_dot,x.phi};
-    };
-    const auto wrap = [](double angle) {
-        angle = std::fmod(angle + M_PI, 2*M_PI);
-        return std::fmod(angle + 2*M_PI, 2*M_PI) - M_PI;
+        return std::array<float, n>{x.p_n,x.p_e,x.h,x.V,x.psi,x.h_dot,x.phi};
     };
     ce::TrajectoryPredict predictor(ce::PredictParams{});
     for (double scale : {1e-4, 1.0, 100.0}) {
-        for (double bank : {-50.0, 0.0, 50.0}) {
+        for (float bank : {-50.0F, 0.0F, 50.0F}) {
             for (bool process_noise : {false, true}) {
                 SCOPED_TRACE(::testing::Message() << scale << ',' << bank << ',' << process_noise);
                 ce::UncertaintyParams params;
                 if (!process_noise) params.process_noise_diagonal.fill(0.0);
                 ce::TrajectoryUncertainty uncertainty(params);
-                ce::PredictState state{10,-5,100,20,3.13,1.2,-bank*M_PI/180.0};
+                ce::PredictState state{10,-5,100,20,3.13,1.2,-bank*static_cast<float>(M_PI)/180.0F};
                 state.phi_setpoint = -.5*state.phi;
                 ce::PredictionInputTrajectory inputs;
-                inputs.fill({22,103,-.4,9.80665*std::tan(bank*M_PI/180.0)});
+                inputs.fill({22,103,-.4,9.80665F*std::tan(bank*static_cast<float>(M_PI)/180.0F)});
                 ce::PredictionMeanTrajectory mean;
                 predictor.predict(state,inputs[0],.1,mean);
-                ce::PredictStateCovariance expected{};
+                std::array<double, n*n> expected{};
                 for (std::size_t r=0;r<n;++r) for (std::size_t c=0;c<n;++c)
                     expected[r*n+c] = scale*((r==c ? .04 : 0.0)
                         + .002*std::cos(double(r)-double(c)));
+                ce::PredictStateCovariance initial;
+                std::copy(expected.begin(), expected.end(), initial.begin());
+                std::copy(initial.begin(), initial.end(), expected.begin());
                 ce::TrajectoryCone actual;
                 ASSERT_TRUE(uncertainty.propagateAlongMean(
-                    predictor,mean,expected,inputs,.1,actual));
+                    predictor,mean,initial,inputs,.1,actual));
                 for (std::size_t k=0;k<ce::kTrajectoryIntervalCount;++k) {
-                    const auto base = as_array(mean[k]);
-                    const auto next = as_array(predictor.stepRK4(mean[k],inputs[k],.1));
+                    auto origin = mean[k];
+                    auto u = inputs[k];
+                    u.h_cmd -= origin.h;
+                    origin.p_n = origin.p_e = origin.h = 0.0F;
+                    const auto base = as_array(origin);
+                    const auto next = as_array(predictor.stepRK4(origin,u,.1F));
                     std::array<double,n*n> a{};
-                    for (std::size_t c=0;c<n;++c) {
+                    a[0] = a[n+1] = 1;
+                    for (std::size_t c=2;c<n;++c) {
                         auto x = base;
                         x[c] += params.finite_difference_step[c];
                         ce::PredictState perturbed{x[0],x[1],x[2],x[3],x[4],x[5],x[6]};
                         perturbed.phi_setpoint = std::isfinite(mean[k].phi_setpoint)
                             ? mean[k].phi_setpoint : mean[k].phi;
-                        const auto step = as_array(predictor.stepRK4(perturbed,inputs[k],.1));
+                        const auto step = as_array(predictor.stepRK4(perturbed,u,.1F));
                         for (std::size_t r=0;r<n;++r) {
                             double delta = step[r]-next[r];
-                            if (r==4 || r==6) delta = wrap(delta);
-                            a[r*n+c] = delta/params.finite_difference_step[c];
+                            if (r==4 || r==6) delta = std::remainder(delta, 2.0 * static_cast<float>(M_PI));
+                            a[r*n+c] = delta/(x[c]-base[c]);
                         }
                     }
-                    ce::PredictStateCovariance next_p{};
+                    std::array<double, n*n> next_p{};
                     for (std::size_t r=0;r<n;++r) for (std::size_t c=0;c<n;++c)
                         for (std::size_t i=0;i<n;++i) for (std::size_t j=0;j<n;++j)
                             next_p[r*n+c] += a[r*n+i]*expected[i*n+j]*a[c*n+j];
                     for (std::size_t r=0;r<n;++r) {
-                        next_p[r*n+r] = std::max(params.covariance_diagonal_floor,
+                        next_p[r*n+r] = std::max<double>(params.covariance_diagonal_floor,
                             next_p[r*n+r]+params.process_noise_diagonal[r]*.1);
                         for (std::size_t c=r+1;c<n;++c)
                             next_p[r*n+c] = next_p[c*n+r] =
@@ -158,9 +165,14 @@ TEST(TrajectoryUncertainty, DenseCovarianceMatchesDirectQuadraticFormOverFullHor
                     expected = next_p;
                     ASSERT_TRUE(ce::TrajectoryUncertainty::covarianceIsFiniteAndPsd(
                         actual[k+1].state_covariance));
-                    for (std::size_t i=0;i<n*n;++i)
-                        EXPECT_NEAR(actual[k+1].state_covariance[i],expected[i],
-                            1e-11*std::max(1.0,std::abs(expected[i])));
+                    for (std::size_t i=0;i<n*n;++i) {
+                        // Scale cross terms by the two standard deviations:
+                        // an off-diagonal covariance can cross zero mid-turn.
+                        const double scale_rc = std::sqrt(
+                            expected[(i/n)*(n+1)] * expected[(i%n)*(n+1)]);
+                        EXPECT_NEAR(actual[k+1].state_covariance[i], expected[i],
+                            64*std::numeric_limits<float>::epsilon()*scale_rc);
+                    }
                 }
             }
         }
@@ -182,12 +194,12 @@ TEST(TrajectoryUncertainty, DenseEstimatorCovarianceMatchesRectangularTransform)
     ce::PredictStateCovariance covariance;
     ASSERT_TRUE(ce::TrajectoryUncertainty{}.initializeFromEstimatorBelief(
         belief,state,covariance));
-    // At this axis-aligned mean the finite-difference transform is explicit.
+    // Independent double-precision evaluation of the estimator velocity probes.
     constexpr double dv = 1e-3;
     std::array<double,n*m> j{};
     j[0*m+6] = j[1*m+7] = 1;
     j[2*m+8] = -1;
-    j[3*m+3] = ((15+dv)-15)/dv;
+    j[3*m+3] = 1;
     j[3*m+4] = j[3*m+5] = (std::sqrt(225+dv*dv)-15)/dv;
     j[4*m+4] = std::atan2(dv,15)/dv;
     j[5*m+5] = -1;
@@ -196,6 +208,53 @@ TEST(TrajectoryUncertainty, DenseEstimatorCovarianceMatchesRectangularTransform)
         double expected = 0;
         for (std::size_t a=0;a<m;++a) for (std::size_t b=0;b<m;++b)
             expected += j[r*m+a]*belief.covariance[a*m+b]*j[c*m+b];
-        EXPECT_NEAR(covariance[r*n+c],expected,1e-10);
+        EXPECT_NEAR(covariance[r*n+c],expected,1e-8);
     }
+}
+
+TEST(TrajectoryUncertainty, CovarianceIsIndependentOfWorldOrigin)
+{
+    ce::EstimatorTrajectoryBelief near{};
+    near.attitude_q = {1, 0, 0, 0};
+    near.velocity_ned = {19, 3, -1};
+    for (std::size_t i = 0; i < ce::kEstimatorBeliefDimension; ++i) {
+        near.covariance[i * ce::kEstimatorBeliefDimension + i] = 0.04F;
+    }
+    auto far = near;
+    far.position_ned = {8192, -8192, -4096};
+    ce::TrajectoryUncertainty uncertainty;
+    ce::PredictParams params;
+    params.b_h = 0.2F;
+    ce::TrajectoryPredict predictor(params);
+    ce::PredictState x, y;
+    ce::PredictStateCovariance p, q;
+    ASSERT_TRUE(uncertainty.initializeFromEstimatorBelief(near, x, p));
+    ASSERT_TRUE(uncertainty.initializeFromEstimatorBelief(far, y, q));
+    EXPECT_EQ(p, q);
+    ce::PredictInput u{20, 8, 1, 5}, shifted = u;
+    shifted.h_cmd += y.h;
+    ASSERT_TRUE(uncertainty.compensateFusionHorizonDelay(predictor, u, .1F, x, p));
+    ASSERT_TRUE(uncertainty.compensateFusionHorizonDelay(predictor, shifted, .1F, y, q));
+    EXPECT_EQ(p, q);
+}
+
+TEST(TrajectoryUncertainty, PreservesCourseUncertaintyDuringHoverTransition)
+{
+    ce::EstimatorTrajectoryBelief belief{};
+    belief.attitude_q = {1, 0, 0, 0};
+    belief.velocity_ned = {.0011F, .00095F, -.0088F};
+    const auto m = ce::kEstimatorBeliefDimension;
+    belief.covariance[3*m + 3] = belief.covariance[4*m + 4] = .01F;
+    ce::PredictState state;
+    ce::PredictStateCovariance covariance;
+    ASSERT_TRUE(ce::TrajectoryUncertainty{}.initializeFromEstimatorBelief(belief, state, covariance));
+
+    const double n = belief.velocity_ned[0], e = belief.velocity_ned[1];
+    constexpr double dv = .001;
+    const double course = std::atan2(e, n);
+    const double dn = (std::atan2(e, n + dv) - course) / dv;
+    const double de = (std::atan2(e + dv, n) - course) / dv;
+    const double variance = .01 * (dn*dn + de*de);
+    EXPECT_NEAR(covariance[4*ce::kPredictStateDimension + 4], variance,
+                8 * std::numeric_limits<float>::epsilon() * variance);
 }

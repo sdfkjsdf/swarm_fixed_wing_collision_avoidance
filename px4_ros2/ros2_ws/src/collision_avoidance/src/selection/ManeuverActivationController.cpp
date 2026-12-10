@@ -15,14 +15,29 @@ ManeuverActivationStatus ManeuverActivationController::update(
     if (sample.timestamp_us < m_last_timestamp_us) {
         return m_status;
     }
+    if (sample.timestamp_us - m_last_timestamp_us > m_max_gap_us) {
+        m_tracking_safe = false;
+    }
     m_last_timestamp_us = sample.timestamp_us;
 
     if (m_status.active) {
-        if (sample.valid && sample.allow_deactivation) {
+        if (!sample.valid || !sample.allow_deactivation) {
+            m_tracking_safe = false;
+            return m_status;
+        }
+        if (!m_tracking_safe || (sample.cpa_guard &&
+                m_safe_revision!=m_status.latched_candidate_input_revision)) {
+            m_safe_revision=m_status.latched_candidate_input_revision;
+            m_safe_since_us = sample.timestamp_us;
+            m_tracking_safe = true;
+        }
+        if (sample.timestamp_us - m_safe_since_us >= m_dwell_us) {
+            m_tracking_safe = false;
             m_status.active = false;
             m_status.just_deactivated = true;
             m_status.deactivation_reason =
-                ManeuverDeactivationReason::CoordinatedNominalReturnSafe;
+                sample.cpa_guard ? ManeuverDeactivationReason::CpaAndTransitionSafe
+                                 : ManeuverDeactivationReason::CoordinatedNominalReturnSafe;
         }
         return m_status;
     }
@@ -72,6 +87,9 @@ void ManeuverActivationController::reset() noexcept
 {
     m_status = ManeuverActivationStatus{};
     m_last_timestamp_us = 0;
+    m_tracking_safe = false;
+    m_safe_since_us = 0;
+    m_safe_revision = 0;
 }
 
 }  // namespace collision_avoidance::selection

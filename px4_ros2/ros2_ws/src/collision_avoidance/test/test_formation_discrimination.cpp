@@ -364,3 +364,53 @@ TEST(FormationCalibration, ReplaySweepAndMetricsPreservePerThreatState)
     EXPECT_LT(sweep[1].metrics.first_entry_time_s, 0.0);
     EXPECT_EQ(sweep[1].metrics.missed_inhibit_cases, 1U);
 }
+
+TEST(FormationDiscrimination, ClearanceLookupUsesPairBudgetAndKeepsTrueRangeRate)
+{
+    auto cfg = makeConfig();
+    cfg.fdz_entry_limit_m = cfg.fdz_exit_limit_m = 0.;
+    cfg.closure_upper_entry_table = {{1.,0.},{19.,4.},{80.,4.}};
+    cfg.closure_upper_exit_table = {{0.,0.},{19.,19./4.5},{90.,19./4.5}};
+    formation::FormationDiscriminator discriminator(cfg);
+    auto input = makeInput(30., 2.);
+    input.lookup_reserve_m = 20.; // 10 m left. 2 m/s is exactly on the entry line.
+    auto result = discriminator.update(input);
+    EXPECT_TRUE(result.entered_formation);
+    EXPECT_DOUBLE_EQ(result.range_m, 30.);
+    EXPECT_DOUBLE_EQ(result.closure_rate_mps, 2.);
+    input.lookup_reserve_m = 20.5;
+    EXPECT_TRUE(discriminator.update(input).retained_by_hysteresis);
+    input.lookup_reserve_m = 21.5;
+    EXPECT_TRUE(discriminator.update(input).exited_formation);
+    input.lookup_reserve_m = 20.5;
+    EXPECT_FALSE(discriminator.update(input).formation_inhibit);
+    input.lookup_reserve_m = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(discriminator.update(input).formation_inhibit);
+}
+
+TEST(FormationDiscrimination, CommonBoundaryMirrorsRangeErrorAndRadialSpeed)
+{
+    auto cfg = makeConfig();
+    cfg.closure_upper_entry_table = {{1.,0.},{28.,6.}};
+    cfg.closure_upper_exit_table = {{0.,0.},{28.,28./4.5}};
+    for (double distance : {23.,33.}) {
+        for (double speed : {-2.,2.}) {
+            formation::FormationDiscriminator classifier(cfg);
+            auto input = makeInput(distance,speed);
+            input.pair_target_m = 28.;
+            input.lookup_reserve_m = 13.;
+            EXPECT_TRUE(classifier.update(input).entered_formation);
+            input.lookup_reserve_m = 13.5;
+            EXPECT_TRUE(classifier.update(input).retained_by_hysteresis);
+            input.lookup_reserve_m = 14.5;
+            EXPECT_TRUE(classifier.update(input).exited_formation);
+            input.lookup_reserve_m = 13.5;
+            EXPECT_FALSE(classifier.update(input).formation_inhibit);
+        }
+    }
+    formation::FormationDiscriminator classifier(cfg);
+    auto close = makeInput(5.,0.);
+    close.pair_target_m = 28.;
+    close.lookup_reserve_m = 12.;
+    EXPECT_FALSE(classifier.update(close).formation_inhibit);
+}

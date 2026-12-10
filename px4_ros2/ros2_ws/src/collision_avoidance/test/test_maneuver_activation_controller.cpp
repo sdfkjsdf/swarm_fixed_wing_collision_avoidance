@@ -175,3 +175,29 @@ TEST(ManeuverActivationController, ResetClearsEpisodeAndTimestamp)
     EXPECT_FALSE(controller.status().active);
     EXPECT_TRUE(controller.update(sample(1'000'000, -1.0)).just_activated);
 }
+
+TEST(ManeuverActivationController, RequiresContinuousPermissionWithoutEntryLockout)
+{
+    cs::ManeuverActivationController controller(250'000, 100'000);
+    ASSERT_TRUE(controller.update(sample(1'000'000, -0.01)).just_activated);
+    auto monitor = [&](std::uint64_t t, bool permission = true, bool valid = true) {
+        auto s = sample(t, 2.0);
+        s.allow_deactivation = permission;
+        s.valid = valid;
+        return controller.update(s);
+    };
+    EXPECT_TRUE(monitor(1'050'000).active);
+    EXPECT_TRUE(monitor(1'150'000).active);
+    EXPECT_TRUE(monitor(1'200'000, false).active);
+    EXPECT_TRUE(monitor(1'250'000).active);
+    EXPECT_TRUE(monitor(1'350'000).active);
+    EXPECT_TRUE(monitor(1'400'000, true, false).active);
+    EXPECT_TRUE(monitor(1'450'000).active);
+    EXPECT_TRUE(monitor(1'550'000).active);
+    EXPECT_TRUE(monitor(1'750'000).active); // Gap breaks continuity.
+    EXPECT_TRUE(monitor(1'850'000).active);
+    EXPECT_TRUE(monitor(1'950'000).active);
+    EXPECT_TRUE(monitor(1'999'999).active);
+    EXPECT_TRUE(monitor(2'000'000).just_deactivated);
+    EXPECT_TRUE(controller.update(sample(2'000'001, -0.01)).just_activated);
+}

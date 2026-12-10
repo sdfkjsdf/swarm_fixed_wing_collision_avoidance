@@ -56,8 +56,9 @@ TransferSameCoordinate::TransferSameCoordinate()
     }
     if (transform_mode == "spawn_offset") {
         m_transform_mode = TransformMode::SpawnOffset;
-    } else if (transform_mode == "geodetic_reference") {
-        m_transform_mode = TransformMode::GeodeticReference;
+    } else if (transform_mode == "geodetic_reference" || transform_mode == "px4_map_reference") {
+        m_transform_mode = transform_mode == "px4_map_reference"
+            ? TransformMode::Px4MapReference : TransformMode::GeodeticReference;
         m_common_transform =
             std::make_unique<collision_avoidance::coordinate::CommonNedTransform>(
                 m_common_reference);
@@ -66,7 +67,7 @@ TransferSameCoordinate::TransferSameCoordinate()
         }
     } else {
         throw std::runtime_error(
-            "transform_mode must be 'spawn_offset' or 'geodetic_reference'");
+            "transform_mode must be 'spawn_offset', 'geodetic_reference' or 'px4_map_reference'");
     }
 
     m_spawn_offsets.resize(required_size);
@@ -151,7 +152,7 @@ TransferSameCoordinate::TransferSameCoordinate()
 }
 
 bool TransferSameCoordinate::translationForAgent(
-    int agent, std::array<double, 3> & translation) const
+    int agent, double north_m, double east_m, std::array<double, 3> & translation) const
 {
     if (m_transform_mode == TransformMode::SpawnOffset) {
         const auto & spawn = m_spawn_offsets[agent];
@@ -165,18 +166,23 @@ bool TransferSameCoordinate::translationForAgent(
     if (!m_agent_references[agent].valid) {
         return false;
     }
-    return m_common_transform->translationFrom(
-        m_agent_references[agent].geodetic, translation);
+    const auto & reference = m_agent_references[agent].geodetic;
+    return translationFromReference(reference.latitude_deg, reference.longitude_deg,
+        reference.altitude_m, north_m, east_m, translation);
 }
 
 bool TransferSameCoordinate::translationFromReference(
     double latitude_deg,
     double longitude_deg,
-    double altitude_m,
+    double altitude_m, double north_m, double east_m,
     std::array<double, 3> & translation) const
 {
     if (m_transform_mode == TransformMode::SpawnOffset) {
         return false;
+    }
+    if (m_transform_mode == TransformMode::Px4MapReference) {
+        return m_common_transform->px4MapTranslationAt(
+            {latitude_deg, longitude_deg, altitude_m}, north_m, east_m, translation);
     }
     return m_common_transform->translationFrom(
         {latitude_deg, longitude_deg, altitude_m}, translation);
@@ -192,7 +198,7 @@ void TransferSameCoordinate::warnMissingReference(int agent)
 void TransferSameCoordinate::onLocalPosition(
     int agent, const px4_msgs::msg::VehicleLocalPosition::UniquePtr message)
 {
-    if (m_transform_mode == TransformMode::GeodeticReference) {
+    if (m_transform_mode != TransformMode::SpawnOffset) {
         if (!message->xy_global || !message->z_global
             || !std::isfinite(message->ref_lat)
             || !std::isfinite(message->ref_lon)
@@ -205,7 +211,7 @@ void TransferSameCoordinate::onLocalPosition(
     }
 
     std::array<double, 3> translation{};
-    if (!translationForAgent(agent, translation)) {
+    if (!translationForAgent(agent, message->x, message->y, translation)) {
         warnMissingReference(agent);
         return;
     }
@@ -213,7 +219,7 @@ void TransferSameCoordinate::onLocalPosition(
     transformed.x += static_cast<float>(translation[0]);
     transformed.y += static_cast<float>(translation[1]);
     transformed.z += static_cast<float>(translation[2]);
-    if (m_transform_mode == TransformMode::GeodeticReference) {
+    if (m_transform_mode != TransformMode::SpawnOffset) {
         transformed.ref_lat = m_common_reference.latitude_deg;
         transformed.ref_lon = m_common_reference.longitude_deg;
         transformed.ref_alt = static_cast<float>(m_common_reference.altitude_m);
@@ -225,17 +231,17 @@ void TransferSameCoordinate::onGroundTruth(
     int agent, const px4_msgs::msg::VehicleLocalPosition::UniquePtr message)
 {
     std::array<double, 3> translation{};
-    if (m_transform_mode == TransformMode::GeodeticReference) {
+    if (m_transform_mode != TransformMode::SpawnOffset) {
         if (!message->xy_global || !message->z_global
             || !translationFromReference(
-                message->ref_lat, message->ref_lon, message->ref_alt, translation)) {
+                message->ref_lat, message->ref_lon, message->ref_alt, message->x, message->y, translation)) {
             RCLCPP_WARN_THROTTLE(
                 get_logger(), *get_clock(), 5000,
                 "agent %d ground-truth reference unavailable; common-frame message skipped",
                 agent);
             return;
         }
-    } else if (!translationForAgent(agent, translation)) {
+    } else if (!translationForAgent(agent, message->x, message->y, translation)) {
         return;
     }
 
@@ -243,7 +249,7 @@ void TransferSameCoordinate::onGroundTruth(
     transformed.x += static_cast<float>(translation[0]);
     transformed.y += static_cast<float>(translation[1]);
     transformed.z += static_cast<float>(translation[2]);
-    if (m_transform_mode == TransformMode::GeodeticReference) {
+    if (m_transform_mode != TransformMode::SpawnOffset) {
         transformed.ref_lat = m_common_reference.latitude_deg;
         transformed.ref_lon = m_common_reference.longitude_deg;
         transformed.ref_alt = static_cast<float>(m_common_reference.altitude_m);
@@ -255,7 +261,7 @@ void TransferSameCoordinate::onOdometry(
     int agent, const px4_msgs::msg::VehicleOdometry::UniquePtr message)
 {
     std::array<double, 3> translation{};
-    if (!translationForAgent(agent, translation)) {
+    if (!translationForAgent(agent, message->position[0], message->position[1], translation)) {
         warnMissingReference(agent);
         return;
     }
@@ -268,7 +274,7 @@ void TransferSameCoordinate::onBelief(
     int agent, const px4_msgs::msg::EstimatorTrajectoryBelief::UniquePtr message)
 {
     std::array<double, 3> translation{};
-    if (!translationForAgent(agent, translation)) {
+    if (!translationForAgent(agent, message->position[0], message->position[1], translation)) {
         warnMissingReference(agent);
         return;
     }
@@ -281,20 +287,20 @@ void TransferSameCoordinate::onCone(
     int agent, const collision_avoidance::msg::TrajectoryCone::UniquePtr message)
 {
     std::array<double, 3> translation{};
-    if (!translationForAgent(agent, translation)) {
-        warnMissingReference(agent);
-        return;
-    }
     auto transformed = *message;
     const std::size_t point_count = std::min<std::size_t>(
         transformed.point_count, transformed.mean_position_ned.size() / 3);
     for (std::size_t point = 0; point < point_count; ++point) {
         const std::size_t base = point * 3;
+        if (!translationForAgent(agent, message->mean_position_ned[base],
+                message->mean_position_ned[base + 1], translation)) {
+            warnMissingReference(agent);
+            return;
+        }
         transformed.mean_position_ned[base] += static_cast<float>(translation[0]);
         transformed.mean_position_ned[base + 1] += static_cast<float>(translation[1]);
         transformed.mean_position_ned[base + 2] += static_cast<float>(translation[2]);
     }
-    // A deterministic translation does not rotate or enlarge covariance.
     m_cone_publishers[agent]->publish(transformed);
 }
 

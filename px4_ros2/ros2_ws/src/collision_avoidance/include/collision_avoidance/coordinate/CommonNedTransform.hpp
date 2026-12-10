@@ -22,6 +22,10 @@ public:
         const GeodeticReference & local_reference,
         std::array<double, 3> & translation_ned) const;
 
+    bool px4MapTranslationAt(
+        const GeodeticReference & local_reference, double north_m, double east_m,
+        std::array<double, 3> & translation_ned) const;
+
 private:
     GeodeticReference m_common_reference;
     double m_meridional_radius_m{0.0};
