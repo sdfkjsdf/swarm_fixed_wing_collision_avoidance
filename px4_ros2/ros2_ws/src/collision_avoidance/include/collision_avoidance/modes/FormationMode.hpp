@@ -167,6 +167,12 @@ private:
     rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr m_orbit_phase_sub;
     std::atomic<OrbitPhase> m_orbit_phase_mt2rt{OrbitPhase::Cruise};
     bool m_orbit_mission_active_mt{false};
+    rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr m_sweep_ready_pub;
+    std::array<rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr,4> m_sweep_ready_subs;
+    std::array<bool,4> m_sweep_ready{};
+    bool m_sweep_mode{};
+    bool m_project_rejoin{};
+    std::atomic<bool> m_rejoining_mt2rt{false};
 
     /* ── mt → rt: swarm snapshot 채널 ── */
     collision_avoidance::types::ControlInputQueue m_input_queue_mt2rt{};
@@ -231,5 +237,5 @@ private:
         ManeuverSelectionPublishedSetpointSnapshot &)>
         m_published_setpoint_callback_mt;
     void recordPublishedSetpoint(float ground_speed, float lateral_acceleration,
-                                 bool valid);
+                                 bool valid, bool avoidance = false);
 };

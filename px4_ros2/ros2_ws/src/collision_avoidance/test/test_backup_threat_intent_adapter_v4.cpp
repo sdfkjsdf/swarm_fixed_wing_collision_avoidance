@@ -17,10 +17,10 @@ ce::ReceivedTrajectoryIntent straightIntent(std::uint64_t timestamp_us)
     intent.candidate_input = {20.0, 100.0, 0.0, 0.0};
     for (std::size_t index = 0;
          index < intent.reconstructed_mean.size(); ++index) {
-        const double time_s = static_cast<double>(index)
+        const float time_s = static_cast<float>(index)
             * ce::kTrajectoryIntentStepSeconds;
         intent.reconstructed_mean[index] = {
-            20.0 * time_s, 0.0, 100.0, 20.0, 0.0, 0.0, 0.0};
+            20.0F * time_s, 0.0, 100.0, 20.0, 0.0, 0.0, 0.0};
     }
     return intent;
 }

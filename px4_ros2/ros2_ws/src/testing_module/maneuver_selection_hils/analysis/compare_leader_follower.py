@@ -16,7 +16,7 @@ SIDES = np.array([1.,1.,-1.,-1.])
 ALONG = np.array([50.,100.,50.,100.]) / np.sqrt(2.0)
 PAIRS = list(combinations(range(5),2))
 
-def load(run, shadow_only, guidance='leader_follower'):
+def load(run, shadow_only, guidance='leader_follower', *, selection_disabled=False):
     activation = []
     exits = []
     overrides = []
@@ -25,7 +25,12 @@ def load(run, shadow_only, guidance='leader_follower'):
         log = (run/f'guidance_{vehicle}.log').read_text(errors='replace')
         if f'{guidance} vehicle={vehicle} leader=0' not in log:
             raise ValueError(f'{run}: aircraft {vehicle} did not select leader-follower guidance')
-        if f'distributed maneuver selection: enabled=1 shadow_only={int(shadow_only)} ' not in log:
+        if selection_disabled:
+            if ('distributed maneuver selection: enabled=1' in log
+                    or 'orbit command handoff avoidance' in log
+                    or 'collision-avoidance override:' in log):
+                raise ValueError(f'{run}: unexpected active selection or override on {vehicle}')
+        elif f'distributed maneuver selection: enabled=1 shadow_only={int(shadow_only)} ' not in log:
             raise ValueError(f'{run}: unexpected collision-avoidance policy for aircraft {vehicle}')
         match = pattern.search(log)
         if match is None:

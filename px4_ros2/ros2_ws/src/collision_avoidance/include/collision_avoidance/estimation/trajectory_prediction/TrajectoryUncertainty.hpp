@@ -19,7 +19,7 @@ public:
     bool compensateFusionHorizonDelay(
         const TrajectoryPredict & predictor,
         const PredictInput & input,
-        double delay_s,
+        float delay_s,
         PredictState & state,
         PredictStateCovariance & covariance) const;
 
@@ -28,7 +28,7 @@ public:
         const PredictState & initial_state,
         const PredictStateCovariance & initial_covariance,
         const PredictionInputTrajectory & inputs,
-        double dt,
+        float dt,
         TrajectoryCone & cone) const;
 
     bool propagateAlongMean(
@@ -36,27 +36,26 @@ public:
         const PredictionMeanTrajectory & mean_trajectory,
         const PredictStateCovariance & initial_covariance,
         const PredictionInputTrajectory & inputs,
-        double dt,
+        float dt,
         TrajectoryCone & cone) const;
 
     static bool covarianceIsFiniteAndPsd(
         const PredictStateCovariance & covariance,
-        double tolerance = 1.0e-8);
+        float tolerance = 1.0e-8F);
 
 private:
     bool propagateOneStep(
         const TrajectoryPredict & predictor,
         const PredictInput & input,
-        double dt,
+        float dt,
         PredictState & state,
         PredictStateCovariance & covariance) const;
 
     bool propagateCovarianceOneStep(
         const TrajectoryPredict & predictor,
         const PredictInput & input,
-        double dt,
+        float dt,
         const PredictState & linearization_state,
-        const PredictState & predicted_next_state,
         PredictStateCovariance & covariance) const;
 
     UncertaintyParams m_params;

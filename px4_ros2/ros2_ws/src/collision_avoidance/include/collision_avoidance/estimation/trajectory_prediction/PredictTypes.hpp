@@ -16,7 +16,7 @@
    설계 원칙:
      - 외부 의존 0  : Eigen / rclcpp / px4_msgs include 금지
      - POD 만      : sizeof, layout 명확, cache 친화
-     - double      : 1차 지연 시정수 적분 정확도 확보
+     - float32     : 예측 상태, 적분, 송신 표본에 같은 정밀도 사용
      - stateless   : 클래스 자체는 m_params 외 상태 없음 (§4.3)
    ═══════════════════════════════════════════════════════════════ */
 
@@ -26,48 +26,49 @@ namespace collision_avoidance::estimation
 
 /* Seven uncertain flight states plus a deterministic command-filter state.
    ★ PATCH (2026-05-11): 마지막 변수 a_lat → phi (롤각 [rad]).
-       Beard-McLain (9.19) 정형 모델로 전환. 외부 PredictInput 은 그대로
+       롤 명령 기반 조정선회 모델로 전환. 외부 PredictInput 은 그대로
        a_lat_cmd 받음 (stepRK4 진입 시 atan2 로 phi_cmd 변환). */
 struct PredictState {
-    double p_n;     /* [m]    NED north                                */
-    double p_e;     /* [m]    NED east                                 */
-    double h;       /* [m]    altitude (up positive)                   */
-    double V;       /* [m/s]  ground-speed magnitude                   */
-    double psi;     /* [rad]  ground course, wrapped to [-pi, pi]      */
-    double h_dot;   /* [m/s]  current climb rate (autopilot tracking)  */
-    double phi;     /* [rad]  current roll angle (autopilot tracking)  */
+    float p_n;     /* [m]    NED north                                */
+    float p_e;     /* [m]    NED east                                 */
+    float h;       /* [m]    altitude (up positive)                   */
+    float V;       /* [m/s]  ground-speed magnitude                   */
+    float psi;     /* [rad]  ground course, wrapped to [-pi, pi]      */
+    float h_dot;   /* [m/s]  current climb rate (autopilot tracking)  */
+    float phi;     /* [rad]  current roll angle (autopilot tracking)  */
     // Conditioned on published inputs, not an eighth EKF uncertainty state.
     // NaN initializes an isolated prediction at the current measured roll.
-    double phi_setpoint{std::numeric_limits<double>::quiet_NaN()};
+    float phi_setpoint{std::numeric_limits<float>::quiet_NaN()};
 };
-static_assert(sizeof(PredictState) == 64,
-              "PredictState must remain a single 64-byte cache line.");
+static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559
+              && sizeof(PredictState) == 32,
+              "PredictState contains eight IEEE-754 float32 values.");
 
 /* §2.2 — 4-input (★ 본 작업: h_cmd 추가, Beard-McLain (9.19) PD 형태). */
 struct PredictInput {
-    double V_cmd;       /* [m/s]   commanded ground-speed magnitude                  */
-    double h_cmd;       /* [m]     altitude setpoint (목표 고도). NaN 이면 evaluateODE
+    float V_cmd;       /* [m/s]   commanded ground-speed magnitude                  */
+    float h_cmd;       /* [m]     altitude setpoint (목표 고도). NaN 이면 evaluateODE
                                      에서 P-term 0 으로 자동 fallback */
-    double h_dot_cmd;   /* [m/s]   climb-rate setpoint                                */
-    double a_lat_cmd;   /* [m/s²]  lateral acceleration setpoint                      */
+    float h_dot_cmd;   /* [m/s]   climb-rate setpoint                                */
+    float a_lat_cmd;   /* [m/s²]  lateral acceleration setpoint                      */
 };
 
 /* §2.4 + §2.5 — 시정수 + 입력/상태 한계 + 수치 안전값.
    ★ 본 작업: 종 채널이 PD 형태로 확장 (Beard-McLain 9.19). b_h 추가. */
 struct PredictParams {
     /* 1차 지연 시정수 [s]  (§2.4 표) */
-    double tau_V       = 4.0;     /* FW_T_TAS_TC */
-    double tau_hdot    = 2.0;     /* FW_T_ALT_TC (rate term inner loop) */
-    double tau_phi     = 0.415;   /* effective roll response [s]; identify from
+    float tau_V       = 4.0F;     /* FW_T_TAS_TC */
+    float tau_hdot    = 2.0F;     /* FW_T_ALT_TC (rate term inner loop) */
+    float tau_phi     = 0.415F;   /* effective roll response [s]; identify from
                                       roll setpoint -> measured roll, using
                                       FW_R_TC only as the outer-loop anchor */
-    double phi_rate_max = 1.2217304763960306; /* FW_R_RMAX = 70 deg/s [rad/s] */
-    double phi_setpoint_rate_max = 1.5707963267948966; /* FW_PN_R_SLEW_MAX = 90 deg/s */
+    float phi_rate_max = 1.2217304763960306F; /* FW_R_RMAX = 70 deg/s [rad/s] */
+    float phi_setpoint_rate_max = 1.5707963267948966F; /* FW_PN_R_SLEW_MAX = 90 deg/s */
 
-    /* ★ 신규 — 종 채널 PD 의 altitude P 게인 [1/s].
+    /* ★ 신규 — 종 채널 PD 의 altitude P 게인 [1/s²].
        collision_avoidance::FlockingGuidance 의 alt_hold_p_gain 과 등가.
        0.0 으로 두면 기존 1차 지연 동작과 동일 (default 활성). */
-    double b_h         = 0.0;
+    float b_h         = 0.0F;
 
     /* ★ β_φ (roll-altitude coupling) 항 *제거* (2026-05-13 최종):
        옵션 A1 시험: d.h_dot += β_φ·(1−cos(φ)) 형태로 추가했었음.
@@ -84,15 +85,15 @@ struct PredictParams {
            - 또는 PX4 fw_att_control 의 turn coordination FF 직접 모사 (큰 작업) */
 
     /* 입력 saturation 한계 (§2.5) */
-    double V_min       = 12.0;    /* FW_AIRSPD_MIN              */
-    double V_max       = 25.0;    /* FW_AIRSPD_MAX              */
-    double h_dot_max   = 5.0;     /* FW_T_CLMB_MAX (대칭 가정) */
-    double a_lat_max   = 11.68711036881401; /* g * tan(50 deg)    */
+    float V_min       = 12.0F;    /* FW_AIRSPD_MIN              */
+    float V_max       = 25.0F;    /* FW_AIRSPD_MAX              */
+    float h_dot_max   = 5.0F;     /* FW_T_CLMB_MAX (대칭 가정) */
+    float a_lat_max   = 11.68711036881401F; /* g * tan(50 deg)    */
 
     /* 수치 안전 (§2.5) — sqrt(V^2 - h_dot^2) 가 0 으로 가는 것 방지 */
-    double V_h_min     = 1.0;     /* [m/s] 수평 속도 floor      */
+    float V_h_min     = 1.0F;     /* [m/s] 수평 속도 floor      */
     // Effective turn-induced speed loss at the calibrated operating speed.
-    double bank_drag_mps2 = 0.0;
+    float bank_drag_mps2 = 0.0F;
 };
 
 
@@ -108,12 +109,7 @@ struct PredictParams {
    외부 의존 0 을 위해 Eigen::Vector3f 대신 자체 POD.
    호출자가 ROS2 geometry_msgs 등으로 변환 시 .x/.y/.z 직접 접근.
 
-   ★ 2026-05-13 사용자 지적 — *float* 사용 이유:
-     - PX4 측정값 (vehicle_local_position.vx, vy, vz 등) 이 *float32* → 일관
-     - ROS2 publish 대역폭 *50% 절약* (Float32MultiArray, 18 × 4 = 72 byte)
-     - 충돌 회피 정확도엔 *float 도 충분* (정밀도 1e-7 m ≈ 0.1µm, safety margin 5m 의 5e7 배)
-     - PredictState (algorithm 내부) 는 *double 유지* — RK4 적분 정밀도 위함.
-       float ← double narrowing 은 extractAt 에서 *명시적 static_cast*. */
+   Predictor state and transmitted NED samples both use float32. */
 struct Vec3 {
     float x;
     float y;

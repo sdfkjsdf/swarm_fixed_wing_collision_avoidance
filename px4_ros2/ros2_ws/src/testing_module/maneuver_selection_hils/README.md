@@ -172,12 +172,12 @@ the HILS runner.
 
 Selection and execution are separate. Selection proposals are refreshed at
 4 Hz, while the existing 20 Hz trajectory refresh monitors ownship-versus-
-threat AD. Under `amac_ad_threshold`, `AD < 0` starts avoidance. During an
-active episode, each affected pair's current position and current velocity
-vectors are projected to future CPA. Avoidance ends only when every affected
-pair satisfies `d_CPA > D_activation,original`, where the original pair MASD
-is latched at activation. No Flocking command trajectory participates in this
-termination decision, and there is no elapsed-time termination or reactivation
+threat AD. Under `amac_ad_threshold`, `AD < 0` starts avoidance. For the sweep
+profile the worker checks the full common horizon for joint nominal flight,
+the transition against peers still avoiding, and the selected combination
+after release. It also requires fresh peer confirmations from this episode.
+The default sweep profile uses 1 m of extra AD and 250 ms of continuous
+clearance. An invalid sample breaks that interval. There is no reactivation
 lockout. Under `continuous_v4`, AMAC activation and latching stay
 disabled; every newly coordinated V4 tuple is eligible for execution.
 Under `horizon_gated_v4`, AMAC activation remains separate and V4 execution is
@@ -375,3 +375,141 @@ Set `GAZEBO_SEED` to repeat a layout. Each run saves the flight maps (PNG and
 SVG), timeline, event times and metrics under `evaluation/<run ID>/`.
 For analysis of a completed bag, supply the same mode and run ID to
 `process_point_convergence_bag.sh` with `SCENARIO_LABEL=leader_follower_three_lap`.
+
+### Diverging departures and forward formation
+
+Set `LEADER_FOLLOWER_SCENARIO=departure` when running
+`scripts/run_leader_follower_case.sh avoidance`. The seed fixes five dispersed
+spawn locations, their outward courses and initial Gazebo body headings.
+After all five VTOLs transition, the leader enters its rendezvous orbit.
+Three measured laps release the followers to track the four forward slots.
+Once all four meet the 10 m horizontal tolerance for 10 s, the leader
+broadcasts completion and departs along its current ground track. It commands
+a 1.5 km straight segment, an S-curve extending 2.2 km along track and a
+650 m radius clockwise orbit. The phase CSV and figures under
+`evaluation/<run ID>/` use Gazebo model poses. They report both the mission
+sequence and the actual time within formation tolerance in each segment.
+
+### Parallel departure, simultaneous rendezvous and ellipse
+
+Use `LEADER_FOLLOWER_SCENARIO=sweep` for the five-vehicle simulation.
+This option leaves the three-lap and diverging-departure missions available.
+From the built ROS workspace, with the local PX4/Gazebo test bench idle:
+
+```bash
+hils=src/testing_module/maneuver_selection_hils
+export RESULT_ROOT="$PWD/sweep_results" GAZEBO_SEED=20261209
+export LEADER_FOLLOWER_SCENARIO=sweep RUN_ID=sweep_01
+bash "$hils/scripts/run_leader_follower_case.sh" avoidance
+```
+
+The rightmost aircraft (0) starts at east/north (300, 300) m. The seeded
+layout draws adjacent east gaps of 310–365 m and north offsets of ±25 m.
+The body headings and initial courses are 35° clockwise from north. All
+ten horizontal distances are checked against the 300 m minimum.
+
+After the standard hover, fixed-wing transition and stabilization, each
+follower reports Formation activation. The leader waits for fresh tracks,
+the four reports, 15 s of cruise and the 1,100 m entry line. It sends one
+common join signal and follows a 1,250 m radius clockwise arc tangent to
+the 520 m rendezvous circle. The followers track the moving forward slots
+at one and two times the configured step, ±45° from the leader track.
+The default step is 50 m. Set the positive ROS parameter `sweep_slot_step_m`
+in a test-only copy of `AMAC_POLICY_CONFIG` to change it for all five nodes.
+Guidance, the leader’s readiness check and offline evaluation use the same step.
+This leaves spawn positions and the minimum separation requirement unchanged. Their initial relative velocity
+corrections ramp up together. No follower receives a circular waypoint.
+
+The leader requires fresh tracks (250 ms), horizontal errors up to 8 m and
+horizontal velocity-vector errors up to 2 m/s relative to each rotating
+slot for 10 continuous seconds on the circle. Losing these conditions
+withdraws readiness and restarts the dwell. The first valid north-side
+eastbound tangent releases the formation. A 1,500 m straight, 2,200 m S
+and 600 m connecting straight lead to a clockwise ellipse with semiaxes
+780 and 560 m. The runner stops after a measured ellipse revolution plus
+5 s. The default 1,200 s runner timeout bounds the test only. It never
+forces departure from the rendezvous circle.
+
+`analysis/evaluate_sweep_mission.py` reads the five guidance logs and
+synchronous Gazebo model poses. The maps include takeoff. The 20 Hz slot
+metrics start at the last Formation activation and use the physical leader
+ground track. Slot tolerance for independent evaluation is 10 m horizontally
+for all four followers at the same sample. Minimum 3D separation uses every
+original pose across all ten pairs. Wall-clock log events are mapped to the
+simulator time recorded at pose reception. The report distinguishes first
+alignment, any withdrawals, final confirmation and tangent exit. Route
+completion and uninterrupted formation are separate results.
+
+To replay a completed run with the project's analysis Python environment:
+
+```bash
+python3 "$hils/analysis/evaluate_sweep_mission.py" \
+    "$RESULT_ROOT/log/$RUN_ID" "$RESULT_ROOT/evaluation/$RUN_ID" --movie
+```
+
+### Paired sweep evaluation
+
+Use a single frozen layout, Gazebo seed, slot step, guidance binary and
+timing configuration for both flights. Run one at a time. The baseline
+is a shadow run. It computes and advertises decisions while guidance
+continues to fly formation. Only avoidance can override the guidance
+command. A separate test with maneuver_selection_enabled set to false
+is needed to estimate the process CPU cost of adding the entire subsystem.
+
+Set STOPPED_STAGE_TIMING_ENABLED=true for both runs. Validate each stage
+dump with analysis/analyze_stopped_stage_timing.py and reject truncated
+or dropped records. The activation monitor includes inactive decisions.
+Selection time sums snapshot, search and application. Report elapsed
+dispatch-to-apply time separately because it includes scheduling delays.
+Compare distributions and overruns, not just average stage time.
+
+After recording, run the following in a shell with the ROS overlay sourced.
+
+```bash
+python3 "$hils/analysis/audit_sweep_avoidance.py" "$RESULT_ROOT" "$RUN_ID" "$RESULT_ROOT/$RUN_ID.audit.json"
+```
+
+Count negative entry margins without activation, activation without a
+request and request windows without a guidance handoff separately. In
+shadow mode a lack of handoffs is intentional. Inspect negative all-nominal
+margins separately from the selected-candidate activation criterion.
+An overlapping guidance window documents publication, not PX4 receipt.
+Check the raw ten-pair separation, time below the required separation,
+formation errors, route completion and fast re-entries together. Neither
+a smaller command count nor a single close encounter estimates the
+general false-negative rate.
+
+
+### Independent sweep and flocking recovery experiments
+
+Use `scripts/make_guidance_variants.py` with a baseline YAML containing
+`amac_release_margin_m` and either `sweep_slot_step_m` for rendezvous or
+`flocking_desired_distance` for flocking. The generated variants are
+independent and opt-in. Use the same layout and Gazebo seed per scenario.
+Set `RECORD_GAZEBO_TRUTH=true` to record the same physical positions and
+headings during a flocking run.
+
+* The table uses pair spacing S, current range R, closure C, the pair's
+  current MASD D including position uncertainty, and a horizon T of 4.5 s.
+  The lookup argument is S - D - abs(R - S). Entry requires
+  abs(R - S) + T abs(C) <= S - D - release_margin. Retention drops the
+  release margin. The two-node tables implement those lines exactly.
+  The symmetric test is conservative for a pair moving toward its target.
+  It describes local spacing stability only. It cannot certify full
+  formation geometry or predict closed-loop turns. No near-distance
+  blanket exemption is used. New local activation can be inhibited only
+  for a classified pair with a safe joint nominal rollout. Active
+  avoidance and peer requests retain priority.
+* The rejoin variant projects the bounded horizontal velocity reference
+  onto per-neighbor closing-speed limits after the first avoidance handoff.
+  It uses target spacing, the 4.5 s horizon, 0.25 s peer freshness limit
+  and the existing speed and bank limits. Sweep followers use their
+  slot-pursuit velocity until departure. Flocking uses a one-step
+  velocity reference through the end of the mode, preserving the vertical
+  channel. Where all limits are met the reference is unchanged.
+  Infeasible projections retain the original reference. Check the
+  counts in the guidance log. Previews while avoiding are included.
+  The projection assumes constant peer velocity. Physical vehicles lag
+  their references, so verify separation independently.
+* Neither experiment changes the existing release conditions, hides
+  risks during active avoidance or adds a cooldown.

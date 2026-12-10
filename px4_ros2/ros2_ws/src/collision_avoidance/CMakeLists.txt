@@ -29,6 +29,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
     "msg/TrajectoryIntentBatch.msg"
     "msg/ManeuverSelectionDecision.msg"
     "msg/ManeuverCoordination.msg"
+    "msg/ReturnCoordination.msg"
+    "msg/ReturnDependency.msg"
     "msg/InteractionGraphDiagnostics.msg"
     "msg/ManeuverBudgetTrace.msg"
 )
@@ -486,6 +488,16 @@ if(BUILD_TESTING)
     )
     target_include_directories(
         test_pairwise_ad_certification PRIVATE include)
+
+    ament_add_gtest(test_cpa_guard_return test/test_cpa_guard_return.cpp)
+    target_link_libraries(test_cpa_guard_return maneuver_selection_worker)
+    target_include_directories(test_cpa_guard_return PRIVATE include)
+
+    ament_add_gtest(test_dependency_return test/test_dependency_return.cpp)
+    target_include_directories(test_dependency_return PRIVATE include)
+
+    ament_add_gtest(test_return_barrier test/test_return_barrier.cpp)
+    target_include_directories(test_return_barrier PRIVATE include)
 
     ament_add_gtest(test_maneuver_activation_controller
         test/test_maneuver_activation_controller.cpp

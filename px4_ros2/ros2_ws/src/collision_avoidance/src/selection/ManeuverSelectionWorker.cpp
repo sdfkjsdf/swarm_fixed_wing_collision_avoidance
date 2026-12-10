@@ -36,6 +36,8 @@ ManeuverSelectionWorker::ManeuverSelectionWorker(
   m_pair_evaluator(params.evaluator_params),
   m_barrier_evaluator(params.evaluator_params),
   m_joint_evaluator(params.evaluator_params),
+  m_activation_controller((params.joint_return_enabled || params.dependency_return_enabled) ? 0 : params.release_dwell_us,
+      2 * params.trajectory_refresh_period_us),
   m_v4_safe_control(params.v4_safe_control_params),
   m_mode_b_interpolator(params.mode_b_interpolator_params),
   m_mode_b_intent_adapter(params.mode_b_intent_adapter_params),
@@ -53,6 +55,7 @@ ManeuverSelectionWorker::ManeuverSelectionWorker(
     }
     if (m_params.stopped_stage_timing_enabled) {
         m_stopped_stage_timing = std::make_unique<StoppedStageTiming>();
+        if (m_params.cpa_guard_return_enabled) m_cpa_records = std::make_unique<CpaRecords>();
     }
     if (m_params.masd_diagnostics_enabled) {
         m_budget_records = std::make_unique<StoppedBudgetRecords>();
@@ -119,13 +122,24 @@ void ManeuverSelectionWorker::stopAndWriteStageTiming(std::ostream & out)
             << m_selection_submitted.load() << ',' << m_selection_completed.load() << ','
             << m_selection_busy.load() << ',' << m_selection_expired.load() << '\n';
         m_remote_trajectory_worker.writeStoppedStatistics(out);
+        if (m_cpa_records) {
+            out << "[stop-cpa-count]," << m_cpa_records->size << ',' << m_cpa_records->dropped << '\n';
+            for (std::size_t i=0; i<m_cpa_records->size; ++i) {
+                const auto &r=m_cpa_records->records[i];
+                out << "[stop-cpa]," << r.stamp << ',' << r.episode << ',' << r.revision
+                    << ',' << r.cpa_margin << ',' << r.transition_ad << ',' << r.selected_ad
+                    << ',' << r.fresh << ',' << r.current_safe << ',' << r.cpa_clear
+                    << ',' << r.transition_safe << ',' << r.permitted << ',' << r.released << ',' << unsigned(r.input) << '\n';
+            }
+        }
     }
 }
 
 bool ManeuverSelectionWorker::enqueueInput(const WorkerInput & input) noexcept
 {
     std::size_t partition = 0;
-    if (input.kind == InputKind::RemoteDecision) {
+    if (input.kind == InputKind::RemoteDecision || input.kind == InputKind::ReturnVote
+        || input.kind == InputKind::DependencyVote) {
         const int peer = input.remote_vehicle_id;
         if (peer < 0 || peer >= m_params.total_agent_count || peer == m_params.vehicle_id) {
             return false;
@@ -206,6 +220,30 @@ bool ManeuverSelectionWorker::pushPublishedSetpoint(
         return false;
     }
     return true;
+}
+
+bool ManeuverSelectionWorker::pushDependencyReport(int id, const DependencyReport & report) noexcept
+{
+    if (!m_params.dependency_return_enabled) return false;
+    WorkerInput input;
+    input.kind = InputKind::DependencyVote;
+    input.remote_vehicle_id = id;
+    input.dependency = report;
+    if (enqueueInput(input)) return true;
+    m_dropped_inputs.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+bool ManeuverSelectionWorker::pushReturnReport(int id, const ReturnReport & report) noexcept
+{
+    if (!m_params.joint_return_enabled) return false;
+    WorkerInput input;
+    input.kind = InputKind::ReturnVote;
+    input.remote_vehicle_id = id;
+    input.vote = report;
+    if (enqueueInput(input)) return true;
+    m_dropped_inputs.fetch_add(1, std::memory_order_relaxed);
+    return false;
 }
 
 bool ManeuverSelectionWorker::pushRemoteDecision(
@@ -339,6 +377,10 @@ bool ManeuverSelectionWorker::processPending(
             acceptNominalSetpoint(input->nominal);
         } else if (input->kind == InputKind::PublishedSetpoint) {
             acceptPublishedSetpoint(input->published);
+        } else if (input->kind == InputKind::DependencyVote) {
+            m_dependency_return.receive(input->remote_vehicle_id, input->dependency);
+        } else if (input->kind == InputKind::ReturnVote) {
+            m_return_barrier.receive(input->remote_vehicle_id, input->vote);
         } else {
             acceptRemoteDecision(input->remote_vehicle_id, input->decision);
         }
@@ -368,6 +410,7 @@ bool ManeuverSelectionWorker::processPending(
     if (m_published_input_history_lost.exchange(false, std::memory_order_acq_rel)) {
         // A dropped command could be a switch; never propagate through that
         // unknown interval using the previous command as if it were confirmed.
+        m_nominal_published_us = 0;
         m_published_input_head = 0;
         m_published_input_count = 0;
         m_has_latest_belief = false;
@@ -404,7 +447,12 @@ bool ManeuverSelectionWorker::processPending(
         m_has_latest_state = false;
         return finish_without_frame();
     }
-    const bool frame_due = !m_candidate_set_initialized
+    // A new belief inside an unresolved release window lets the owner
+    // re-evaluate both safety and consent before the next periodic refresh.
+    // Do not poll between beliefs or advance the trajectory scheduler.
+    const bool recheck_return = m_params.joint_return_enabled && accepted_belief
+        && m_return_barrier.needsRecheck(due_time_us, m_params.trajectory_refresh_period_us);
+    const bool frame_due = recheck_return || !m_candidate_set_initialized
         || due_time_us >= m_next_candidate_refresh_timestamp_us
         || due_time_us >= m_next_trajectory_refresh_timestamp_us
         || (!m_epoch_evaluated && due_time_us >= m_epoch_generation_timestamp_us
@@ -524,7 +572,9 @@ bool ManeuverSelectionWorker::processPending(
     }
 
     const bool coordination_committed = finalizePendingCoordination(output);
-    if ((selection_due || selection_completed || trajectory_refreshed || coordination_committed)
+    const bool retry_return = recheck_return && frame_ready;
+    if ((selection_due || selection_completed || trajectory_refreshed || coordination_committed
+         || retry_return)
         && m_has_selected_combination) {
         // AMAC peers use the current decision message for post-release safety
         // acknowledgement and selected-intent awareness. Publish that state
@@ -533,7 +583,8 @@ bool ManeuverSelectionWorker::processPending(
         const auto begin = measure ? StoppedStageTiming::now() : 0;
         updateActivationState(
             now_us,
-            selection_due || selection_completed || trajectory_refreshed || coordination_committed,
+            selection_due || selection_completed || trajectory_refreshed || coordination_committed
+                || retry_return,
             output);
         if (measure) {
             const auto end = StoppedStageTiming::now();
@@ -656,6 +707,7 @@ bool ManeuverSelectionWorker::acceptPublishedSetpoint(
     entry.valid = entry.valid && std::isfinite(u.V_cmd) && u.V_cmd > 0.0
         && (std::isfinite(u.h_cmd) || std::isnan(u.h_cmd))
         && std::isfinite(u.h_dot_cmd) && std::isfinite(u.a_lat_cmd);
+    m_nominal_published_us = entry.valid && !entry.avoidance ? snapshot.timestamp_us : 0;
     if (m_published_input_count > 0) {
         auto & last = (*m_published_inputs)[(m_published_input_head
             + m_published_inputs->size() - 1) % m_published_inputs->size()];

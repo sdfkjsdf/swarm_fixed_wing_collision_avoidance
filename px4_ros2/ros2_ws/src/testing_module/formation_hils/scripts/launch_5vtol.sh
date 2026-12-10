@@ -56,12 +56,14 @@ if [ "$NUM_VEHICLES" != "$ROS_NUM" ]; then
 fi
 
 # spawn_config.yaml에서 오프셋 읽기
-declare -a SPAWN_X SPAWN_Y SPAWN_Z
+declare -a SPAWN_X SPAWN_Y SPAWN_Z SPAWN_YAW
 for i in $(seq 0 $((NUM_VEHICLES-1))); do
     line=$(grep "px4_${i}:" "$CONFIG_FILE")
     SPAWN_X[$i]=$(echo "$line" | sed "s/.*x: *\([-0-9.]*\).*/\1/")
     SPAWN_Y[$i]=$(echo "$line" | sed "s/.*y: *\([-0-9.]*\).*/\1/")
     SPAWN_Z[$i]=$(echo "$line" | sed "s/.*z: *\([-0-9.]*\).*/\1/")
+    SPAWN_YAW[$i]=$(sed -n 's/.*yaw: *\([-0-9.]*\).*/\1/p' <<< "$line")
+
 done
 
 # ros_params.yaml에서 오프셋 읽기
@@ -144,7 +146,7 @@ for i in $(seq 0 $((NUM_VEHICLES-1))); do
         --output-file /tmp/standard_vtol_${i}.sdf
 
     gz model --spawn-file=/tmp/standard_vtol_${i}.sdf --model-name=standard_vtol_${i} \
-        -x ${SPAWN_X[$i]} -y ${SPAWN_Y[$i]} -z ${SPAWN_Z[$i]}
+        -x ${SPAWN_X[$i]} -y ${SPAWN_Y[$i]} -z ${SPAWN_Z[$i]} -Y "${SPAWN_YAW[$i]:-0}"
 
     popd > /dev/null
     sleep 2

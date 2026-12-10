@@ -88,6 +88,8 @@ orbit_case=false
 layout_pattern=disk
 case "${TRAFFIC_PATTERN}" in
     leader_follower_orbit) orbit_case=true ;;
+    leader_follower_sweep) orbit_case=true; layout_pattern=parallel_sweep ;;
+    leader_follower_departure) orbit_case=true; layout_pattern=diverging_departure ;;
     leader_follower_three_lap) orbit_case=true; layout_pattern=three_lap_inbound ;;
 esac
 if [[ "${TRAFFIC_PATTERN}" != "point_convergence" \
@@ -97,7 +99,7 @@ if [[ "${TRAFFIC_PATTERN}" != "point_convergence" \
         && "${TRAFFIC_PATTERN}" != "leader_follower" \
         && "${TRAFFIC_PATTERN}" != "formation_random" \
         && "${TRAFFIC_PATTERN}" != "formation_pentagon" ]]; then
-    echo "TRAFFIC_PATTERN must be point_convergence, opposite_edge_crossing, formation, formation_random, formation_pentagon, leader_follower, leader_follower_orbit, or leader_follower_three_lap"
+    echo "TRAFFIC_PATTERN must be point_convergence, opposite_edge_crossing, formation, formation_random, formation_pentagon, leader_follower, leader_follower_orbit, leader_follower_three_lap, leader_follower_departure, or leader_follower_sweep"
     exit 2
 fi
 if [[ "${TRAFFIC_PATTERN}" != "formation_random" && "${orbit_case}" != true && -n "${FORMATION_PLAN:-}${FORMATION_CASE_ID:-}" ]]; then
@@ -225,7 +227,7 @@ if [[ "${TRAFFIC_PATTERN}" == "formation_random" || "${orbit_case}" == true ]]; 
     python3 "${SCRIPT_DIR}/random_formation_layout.py" prepare \
         --plan "${FORMATION_PLAN}" --case "${FORMATION_CASE_ID}" --pattern "${layout_pattern}" \
         --output "${LOG_DIR}/initial_layout" || exit 2
-    if [[ "${layout_pattern}" == three_lap_inbound ]]; then
+    if [[ "${layout_pattern}" != disk ]]; then
         course_list=$(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))["courses_rad"])' "${LOG_DIR}/initial_layout/case.json") || exit 2
         read -r -a COURSES <<< "$course_list"
     fi
@@ -386,9 +388,9 @@ if [[ ${READY} -ne 1 ]]; then
     exit 1
 fi
 
-if [[ "${TRAFFIC_PATTERN}" == "leader_follower" || "${orbit_case}" == true ]]; then
+if [[ "${TRAFFIC_PATTERN}" == "leader_follower" || "${orbit_case}" == true || "${RECORD_GAZEBO_TRUTH:-false}" == true ]]; then
     truth_options=()
-    if [[ "${TRAFFIC_PATTERN}" == leader_follower_three_lap ]]; then truth_options+=(--headings); fi
+    if [[ "${RECORD_GAZEBO_TRUTH:-false}" == true || "${TRAFFIC_PATTERN}" == leader_follower_three_lap || "${TRAFFIC_PATTERN}" == leader_follower_departure || "${TRAFFIC_PATTERN}" == leader_follower_sweep ]]; then truth_options+=(--headings); fi
     python3 "${HILS_ROOT}/analysis/record_leader_follower_truth.py" "${LOG_DIR}/gazebo_truth.csv" "${truth_options[@]}" &
     TRUTH_PID=$!
 fi
@@ -473,7 +475,29 @@ if [[ ${REGISTERED} -ne 1 ]]; then
     exit 1
 fi
 
-sleep "${RUN_DURATION_SECONDS}"
+if [[ "${TRAFFIC_PATTERN}" == leader_follower_sweep ]]; then
+    deadline=$((SECONDS + RUN_DURATION_SECONDS))
+    while (( SECONDS < deadline )); do
+        if grep -q 'ellipse lap complete' "${LOG_DIR}/guidance_0.log"; then
+            sleep 5
+            break
+        fi
+        sleep 2
+    done
+elif [[ "${TRAFFIC_PATTERN}" == leader_follower_departure ]]; then
+    deadline=$((SECONDS + RUN_DURATION_SECONDS))
+    while (( SECONDS < deadline )); do
+        if grep -q 'route=large_orbit' "${LOG_DIR}/guidance_0.log"; then
+            # A 650 m circle at nominal 20 m/s takes 204 s. Record one full circuit.
+            remaining=$((deadline - SECONDS))
+            sleep "$((remaining < 225 ? remaining : 225))"
+            break
+        fi
+        sleep 3
+    done
+else
+    sleep "${RUN_DURATION_SECONDS}"
+fi
 stop_bag
 cleanup
 trap - EXIT INT TERM

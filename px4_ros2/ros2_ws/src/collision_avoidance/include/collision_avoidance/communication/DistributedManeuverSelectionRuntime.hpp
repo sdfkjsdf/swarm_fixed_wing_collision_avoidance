@@ -12,6 +12,8 @@
 
 #include <collision_avoidance/communication/TrajectoryIntentTransport.hpp>
 #include <collision_avoidance/msg/maneuver_coordination.hpp>
+#include <collision_avoidance/msg/return_coordination.hpp>
+#include <collision_avoidance/msg/return_dependency.hpp>
 #include <collision_avoidance/selection/ManeuverSelectionWorker.hpp>
 
 namespace collision_avoidance::communication
@@ -77,6 +79,12 @@ private:
         m_belief_subscription;
     rclcpp::Subscription<px4_msgs::msg::AirspeedValidated>::SharedPtr
         m_airspeed_subscription;
+    using DependencyMessage = collision_avoidance::msg::ReturnDependency;
+    rclcpp::Publisher<DependencyMessage>::SharedPtr m_dependency_publisher;
+    std::vector<rclcpp::Subscription<DependencyMessage>::SharedPtr> m_dependency_subscriptions;
+    using ReturnMessage = collision_avoidance::msg::ReturnCoordination;
+    rclcpp::Publisher<ReturnMessage>::SharedPtr m_return_publisher;
+    std::vector<rclcpp::Subscription<ReturnMessage>::SharedPtr> m_return_subscriptions;
     rclcpp::TimerBase::SharedPtr m_output_timer;
 };
 

@@ -608,6 +608,7 @@ CombinationValidity evaluatePairImpl(
         return horizon_validity;
     }
 
+    double minimum_clearance = std::numeric_limits<double>::infinity();
     for (std::size_t sample_index = 0; sample_index < sample_count; ++sample_index) {
         const double time_offset_s =
             static_cast<double>(sample_index) * kStepSeconds;
@@ -627,6 +628,22 @@ CombinationValidity evaluatePairImpl(
         const double range_m = distance(ownship_sample, threat_sample);
         if (!std::isfinite(range_m)) {
             return CombinationValidity::InvalidTrajectory;
+        }
+        // Aircraft size, desired separation and delay are constant over
+        // this pair. Compare range minus projected uncertainty at like times.
+        if (params.full_horizon_ad_enabled) {
+            double margin = 0.0;
+            if (!uncertaintyMargin(ownship_sample, threat_sample, range_m,
+                    params.confidence_chi_squared, margin)) {
+                return CombinationValidity::InvalidTrajectory;
+            }
+            const double clearance = range_m - margin;
+            if (clearance < minimum_clearance) {
+                minimum_clearance = clearance;
+                result.ad_range_m = range_m;
+                result.ad_time_offset_s = time_offset_s;
+                result.uncertainty_margin_95_m = margin;
+            }
         }
         const std::size_t window = pmrWindow(time_offset_s);
         PmrWindowResult & window_result = result.pmr_windows[window];
@@ -656,26 +673,19 @@ CombinationValidity evaluatePairImpl(
         return CombinationValidity::NoCommonHorizon;
     }
 
-    AlignedConeSample ownship_at_pmr;
-    AlignedConeSample threat_at_pmr;
-    if (!interpolateCone(
-            ownship_intent,
-            ownship_age_s + result.pmr_time_offset_s,
-            ownship_at_pmr)
-        || !interpolateCone(
-            threat_intent,
-            threat_age_s + result.pmr_time_offset_s,
-            threat_at_pmr)) {
-        return CombinationValidity::InvalidTrajectory;
-    }
-
-    if (!uncertaintyMargin(
-            ownship_at_pmr,
-            threat_at_pmr,
-            result.pmr_m,
-            params.confidence_chi_squared,
-            result.uncertainty_margin_95_m)) {
-        return CombinationValidity::InvalidTrajectory;
+    if (!params.full_horizon_ad_enabled) {
+        result.ad_range_m = result.pmr_m;
+        result.ad_time_offset_s = result.pmr_time_offset_s;
+        AlignedConeSample ownship_at_pmr;
+        AlignedConeSample threat_at_pmr;
+        if (!interpolateCone(ownship_intent, ownship_age_s + result.pmr_time_offset_s,
+                ownship_at_pmr)
+            || !interpolateCone(threat_intent, threat_age_s + result.pmr_time_offset_s,
+                threat_at_pmr)
+            || !uncertaintyMargin(ownship_at_pmr, threat_at_pmr, result.pmr_m,
+                params.confidence_chi_squared, result.uncertainty_margin_95_m)) {
+            return CombinationValidity::InvalidTrajectory;
+        }
     }
 
     result.pmr_timestamp_us = evaluation_timestamp_us
@@ -691,7 +701,7 @@ CombinationValidity evaluatePairImpl(
         + result.desired_separation_distance_m
         + result.uncertainty_margin_95_m
         + result.communication_delay_margin_m;
-    result.ad_m = result.pmr_m - result.masd_m;
+    result.ad_m = result.ad_range_m - result.masd_m;
     result.feasible = result.ad_m > 0.0;
     result.reciprocal_cost_defined = result.feasible;
     if (result.reciprocal_cost_defined) {
@@ -762,7 +772,7 @@ bool PositiveMarginBarrierEvaluator::evaluateDirection(
                                const AlignedConeSample & threat,
                                double & value) {
         const double horizontal_speed_squared = std::max(
-            0.0,
+            0.0F,
             ownship.mean.V * ownship.mean.V
                 - ownship.mean.h_dot * ownship.mean.h_dot);
         const double radius_m = horizontal_speed_squared
@@ -1395,7 +1405,7 @@ bool JointManeuverCombinationEvaluator::evaluate(
             ++combination.evaluated_pair_count;
             if (pair.ad_m < combination.minimum_ad_m) {
                 combination.minimum_ad_m = pair.ad_m;
-                combination.minimum_pmr_m = pair.pmr_m;
+                combination.minimum_pmr_m = pair.ad_range_m;
                 combination.minimum_masd_m = pair.masd_m;
             }
             if (!pair.feasible || !pair.reciprocal_cost_defined) {
@@ -1617,7 +1627,7 @@ bool ExhaustiveManeuverCombinationEvaluator::evaluate(
             ++combination.evaluated_pair_count;
             if (pair.ad_m < combination.minimum_ad_m) {
                 combination.minimum_ad_m = pair.ad_m;
-                combination.minimum_pmr_m = pair.pmr_m;
+                combination.minimum_pmr_m = pair.ad_range_m;
                 combination.minimum_masd_m = pair.masd_m;
             }
             if (!pair.feasible || !pair.reciprocal_cost_defined) {

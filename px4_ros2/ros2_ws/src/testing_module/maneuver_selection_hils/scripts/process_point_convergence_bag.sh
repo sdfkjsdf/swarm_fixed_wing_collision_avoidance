@@ -77,7 +77,7 @@ if [[ "${GENERATE_VIDEO}" == "true" ]]; then
     ANALYSIS_ARGS+=(--generate-video)
 fi
 
-if [[ ( "${SCENARIO_LABEL}" == "leader_follower_orbit" || "${SCENARIO_LABEL}" == "leader_follower_three_lap" ) && -d "${LOG_DIR}/px4_instances" ]]; then
+if [[ ( "${SCENARIO_LABEL}" == "leader_follower_orbit" || "${SCENARIO_LABEL}" == "leader_follower_three_lap" || "${SCENARIO_LABEL}" == "leader_follower_departure" || "${SCENARIO_LABEL}" == "leader_follower_sweep" ) && -d "${LOG_DIR}/px4_instances" ]]; then
     "${ANALYSIS_PYTHON}" "${HILS_ROOT}/analysis/check_orbit_airspeed.py" \
         "${LOG_DIR}" "${RESULT_ROOT}/summary/${RUN_ID}/airspeed.csv" || exit 1
 fi
@@ -87,5 +87,15 @@ fi
     "${ANALYSIS_ARGS[@]}" || exit $?
 if [[ "${SCENARIO_LABEL}" == leader_follower_three_lap ]]; then
     exec "${ANALYSIS_PYTHON}" "${HILS_ROOT}/analysis/evaluate_three_lap_mission.py" \
+        "${LOG_DIR}" "${RESULT_ROOT}/evaluation/${RUN_ID}"
+fi
+
+if [[ "${SCENARIO_LABEL}" == leader_follower_sweep ]]; then
+    exec "${ANALYSIS_PYTHON}" "${HILS_ROOT}/analysis/evaluate_sweep_mission.py" \
+        "${LOG_DIR}" "${RESULT_ROOT}/evaluation/${RUN_ID}"
+fi
+
+if [[ "${SCENARIO_LABEL}" == leader_follower_departure ]]; then
+    exec "${ANALYSIS_PYTHON}" "${HILS_ROOT}/analysis/evaluate_departure_mission.py" \
         "${LOG_DIR}" "${RESULT_ROOT}/evaluation/${RUN_ID}"
 fi

@@ -16,7 +16,7 @@ constexpr float turning_acceleration = 2.6277f;
 
 PoseVel motionOf(const estimation::PredictState & state)
 {
-    const double horizontal = std::sqrt(std::max(0., state.V * state.V - state.h_dot * state.h_dot));
+    const double horizontal = std::sqrt(std::max(0.0F, state.V * state.V - state.h_dot * state.h_dot));
     return {{float(state.p_n), float(state.p_e), float(-state.h)},
             {float(horizontal * std::cos(state.psi)), float(horizontal * std::sin(state.psi)),
              float(-state.h_dot)}};

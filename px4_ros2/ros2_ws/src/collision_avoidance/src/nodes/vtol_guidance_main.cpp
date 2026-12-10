@@ -37,6 +37,12 @@ int main(int argc, char * argv[])
     node->declare_parameter<std::string>(
         "avoidance_execution_policy", "amac_ad_threshold");
     node->declare_parameter<bool>("amac_active_switching_enabled", false);
+    node->declare_parameter<bool>("amac_full_horizon_ad_enabled", false);
+    node->declare_parameter<double>("amac_release_margin_m", 0.0);
+    node->declare_parameter<int>("amac_release_dwell_ms", 0);
+    node->declare_parameter<bool>("amac_joint_return_enabled", false);
+    node->declare_parameter<bool>("amac_dependency_return_enabled", false);
+    node->declare_parameter<bool>("amac_cpa_guard_return_enabled", false);
     node->declare_parameter<double>("amac_active_switch_cost_margin", 0.0);
     node->declare_parameter<double>(
         "amac_active_switch_minimum_ad_margin_m", 0.0);
@@ -84,6 +90,7 @@ int main(int argc, char * argv[])
     node->declare_parameter<double>("mode_b_certification_tolerance_m", 1.0e-6);
     node->declare_parameter<double>("mode_b_maximum_intent_age_s", 1.0);
     node->declare_parameter<bool>("formation_discrimination_enabled", false);
+    node->declare_parameter<bool>("formation_clearance_table", false);
     node->declare_parameter<std::string>(
         "formation_aggregation_policy", "per_threat_exemption_only");
     node->declare_parameter<std::string>(
@@ -165,6 +172,18 @@ int main(int argc, char * argv[])
             "amac_active_switch_cost_margin").as_double();
         params.active_switch_minimum_ad_margin_m = node->get_parameter(
             "amac_active_switch_minimum_ad_margin_m").as_double();
+        params.evaluator_params.full_horizon_ad_enabled =
+            node->get_parameter("amac_full_horizon_ad_enabled").as_bool();
+        params.release_margin_m = node->get_parameter("amac_release_margin_m").as_double();
+        const auto dwell_ms = node->get_parameter("amac_release_dwell_ms").as_int();
+        if (dwell_ms < 0 || dwell_ms > std::numeric_limits<std::int64_t>::max() / 1000
+            || !std::isfinite(params.release_margin_m) || params.release_margin_m < 0.0) {
+            throw std::invalid_argument("Invalid AMAC release margin or dwell");
+        }
+        params.release_dwell_us = static_cast<std::uint64_t>(dwell_ms) * 1000;
+        RCLCPP_INFO(node->get_logger(), "AMAC full_horizon_ad=%d release_margin=%.2f m release_dwell=%ld ms",
+            params.evaluator_params.full_horizon_ad_enabled, params.release_margin_m,
+            static_cast<long>(dwell_ms));
         params.gravity_mps2 = node->get_parameter("gravity").as_double();
         const double maximum_roll_radians =
             node->get_parameter("max_roll_deg").as_double()
@@ -209,6 +228,23 @@ int main(int argc, char * argv[])
             "maneuver_selection_exhaustive_test_mode").as_bool();
         params.interaction_graph_params.enabled = node->get_parameter(
             "amac_interaction_graph_enabled").as_bool();
+        params.joint_return_enabled = node->get_parameter("amac_joint_return_enabled").as_bool();
+        params.dependency_return_enabled =
+            node->get_parameter("amac_dependency_return_enabled").as_bool();
+        params.cpa_guard_return_enabled =
+            node->get_parameter("amac_cpa_guard_return_enabled").as_bool();
+        if (params.cpa_guard_return_enabled && !params.evaluator_params.full_horizon_ad_enabled)
+            throw std::invalid_argument("Guarded CPA return requires full-horizon AD");
+        if (params.joint_return_enabled + params.dependency_return_enabled + params.cpa_guard_return_enabled > 1)
+            throw std::invalid_argument("Select only one AMAC return protocol");
+        if (params.joint_return_enabled || params.dependency_return_enabled || params.cpa_guard_return_enabled) {
+            if (!params.interaction_graph_params.enabled || params.release_dwell_us == 0 ||
+                params.execution_policy != collision_avoidance::selection::ManeuverExecutionPolicy::AmacAdThreshold) {
+                throw std::invalid_argument("Selected return policy requires graph AMAC and a positive dwell");
+            }
+            RCLCPP_INFO(node->get_logger(), "%s return enabled (common evaluation clock required)",
+                params.cpa_guard_return_enabled ? "CPA guard" : (params.dependency_return_enabled ? "Dependency" : "Joint"));
+        }
         params.interaction_graph_params.ad_screen_m =
             node->get_parameter(
                 "amac_interaction_graph_ad_screen_m").as_double();
@@ -226,7 +262,8 @@ int main(int argc, char * argv[])
         params.interaction_graph_params.trajectory_library_version =
             static_cast<std::uint64_t>(trajectory_library_version);
         params.interaction_graph_params.ad_masd_config_version =
-            static_cast<std::uint64_t>(ad_masd_config_version);
+            static_cast<std::uint64_t>(ad_masd_config_version)
+            | (params.evaluator_params.full_horizon_ad_enabled ? (1ULL << 32) : 0ULL);
         params.interaction_graph_params.config_version =
             static_cast<std::uint64_t>(graph_config_version);
         params.v4_safe_control_enabled = node->get_parameter(
@@ -326,8 +363,13 @@ int main(int argc, char * argv[])
 
         params.formation_discrimination_enabled = node->get_parameter(
             "formation_discrimination_enabled").as_bool();
+        params.formation_clearance_table = node->get_parameter(
+            "formation_clearance_table").as_bool();
         params.formation_target_separation_m = node->get_parameter(
             "flocking_desired_distance").as_double();
+        if (params.formation_clearance_table && node->has_parameter("sweep_slot_step_m")) {
+            params.formation_target_separation_m = node->get_parameter("sweep_slot_step_m").as_double();
+        }
         auto & formation_config = params.formation_boundary_config;
         formation_config.profile_name = node->get_parameter(
             "formation_profile_name").as_string();

@@ -1,3 +1,4 @@
+#include <collision_avoidance/guidance/RejoinVelocity.hpp>
 #include <collision_avoidance/modes/FormationMode.hpp>
 
 #include <collision_avoidance/control/GroundToEasAdapter.hpp>
@@ -152,7 +153,11 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
     }
     const auto guidance_mode = _node.get_parameter("test_guidance_mode").as_string();
     m_point_convergence_test_mode = guidance_mode == "point_convergence";
-    const bool three_lap = guidance_mode == "leader_follower_three_lap";
+    m_sweep_mode = guidance_mode == "leader_follower_sweep";
+    m_project_rejoin = _node.declare_parameter<bool>("project_rejoin", false)
+        && (m_sweep_mode || guidance_mode == "formation");
+    const bool forward_route = m_sweep_mode || guidance_mode == "leader_follower_departure";
+    const bool three_lap = forward_route || guidance_mode == "leader_follower_three_lap";
     if (guidance_mode == "leader_follower" || guidance_mode == "leader_follower_orbit" || three_lap) {
         if (m_total_agent_num > 5) {
             throw std::invalid_argument("leader_follower supports leader 0 and up to four follower slots");
@@ -168,11 +173,34 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
             orbit.radius_m = declare_or_get("orbit_radius_m", orbit.radius_m);
             orbit.cruise_before_join_s = declare_or_get("orbit_cruise_before_join_s", orbit.cruise_before_join_s);
             orbit.initial_course_rad = declare_or_get("preflight_desired_course_rad", 0.F);
+            orbit.forward_route = forward_route;
+            if (m_sweep_mode) {
+                // Tangent point after the common cruise. Leader spawn is the
+                // anchor of the parallel layout, in the shared PX4 map.
+                orbit.slot_step_m = declare_or_get("sweep_slot_step_m", orbit.slot_step_m);
+                const float entry = declare_or_get("sweep_entry_distance_m", 1100.F);
+                orbit.configureSweep(300.F + entry*std::cos(orbit.initial_course_rad),
+                                     300.F + entry*std::sin(orbit.initial_course_rad));
+            }
             m_leader_follower->setOrbit(orbit);
             if (three_lap) {
                 if (m_total_agent_num != 5) throw std::invalid_argument("three-lap mission requires five aircraft");
                 const auto phase_qos = rclcpp::QoS(1).reliable().transient_local();
-                const char * topic = "/common/px4_0/three_lap_mission_phase";
+                if (m_sweep_mode) {
+                    for (int id=1; id<=4; ++id) {
+                        const auto ready_topic = "/common/px4_"+std::to_string(id)+"/sweep_ready";
+                        if (m_vehicle_id == 0)
+                            m_sweep_ready_subs[id-1] = _node.create_subscription<std_msgs::msg::UInt8>(
+                                ready_topic, phase_qos, [this,id](std_msgs::msg::UInt8::ConstSharedPtr msg) {
+                                    m_sweep_ready[id-1] = msg->data == 1;
+                                });
+                        else if (m_vehicle_id == id)
+                            m_sweep_ready_pub = _node.create_publisher<std_msgs::msg::UInt8>(ready_topic,phase_qos);
+                    }
+                }
+                const char * topic = m_sweep_mode ? "/common/px4_0/sweep_mission_phase"
+                                    : forward_route ? "/common/px4_0/departure_mission_phase"
+                                                   : "/common/px4_0/three_lap_mission_phase";
                 if (m_vehicle_id == 0) {
                     m_three_lap_leader_mt.emplace(orbit);
                     m_orbit_phase_pub = _node.create_publisher<std_msgs::msg::UInt8>(topic, phase_qos);
@@ -180,12 +208,21 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
                 } else {
                     m_orbit_phase_sub = _node.create_subscription<std_msgs::msg::UInt8>(
                         topic, phase_qos, [this](std_msgs::msg::UInt8::ConstSharedPtr msg) {
-                            if (msg->data <= static_cast<unsigned>(OrbitPhase::Hold))
-                                m_orbit_phase_mt2rt.store(static_cast<OrbitPhase>(msg->data));
+                            if (msg->data <= static_cast<unsigned>(OrbitPhase::Aligned)) {
+                                const auto phase = static_cast<OrbitPhase>(msg->data);
+                                const auto previous = m_orbit_phase_mt2rt.exchange(phase);
+                                if (phase == OrbitPhase::Hold) m_rejoining_mt2rt.store(false);
+                                if (phase == (m_sweep_mode ? OrbitPhase::Aligned : OrbitPhase::Hold) && previous != phase) {
+                                    RCLCPP_INFO(_node.get_logger(), "[Formation] formation complete received");
+                                }
+                            }
                         });
                 }
             }
-            if (three_lap) {
+            if (m_sweep_mode) {
+                RCLCPP_INFO(_node.get_logger(), "[Formation] sweep N=%.3f E=%.3f R=%.3f approach=%.3f slot_step_m=%.6f",
+                            orbit.north_m, orbit.east_m, orbit.radius_m, orbit.approach_radius, orbit.slot_step_m);
+            } else if (three_lap) {
                 using Mission = collision_avoidance::guidance::ThreeLapMission;
                 RCLCPP_INFO(_node.get_logger(), "[Formation] orbit N=%.3f E=%.3f R=%.3f leader_cruise_s=%.3f join_laps=%u",
                             orbit.north_m, orbit.east_m, orbit.radius_m, Mission::initial_cruise_s, Mission::required_laps);
@@ -261,8 +298,10 @@ void FormationMode::queueFormationSnapshot()
     snapshot.num_agents = m_total_agent_num;
     snapshot.agents[m_vehicle_id] = m_state_for_control_mt[m_vehicle_id];
     for (int peer = 0; peer < m_total_agent_num; ++peer) {
-        const bool checking_slots = m_three_lap_leader_mt && m_three_lap_leader_mt->phase() == OrbitPhase::Join;
-        if (peer == m_vehicle_id || (m_leader_follower && peer != 0 && !checking_slots)) continue;
+        const bool checking_slots = m_three_lap_leader_mt &&
+            (m_sweep_mode || m_three_lap_leader_mt->phase() == OrbitPhase::Join);
+        if (peer == m_vehicle_id || (m_leader_follower && peer != 0 && !checking_slots
+            && !m_rejoining_mt2rt.load())) continue;
         collision_avoidance::estimation::PoseVel predicted;
         if (m_peer_tracks_mt[peer].at(m_self_sample_us, m_peer_predictor, predicted)
             == PeerTrack::Model::Unavailable) continue;
@@ -275,7 +314,15 @@ void FormationMode::queueFormationSnapshot()
     if (m_orbit_mission_active_mt && m_three_lap_leader_mt) {
         const auto old_phase = m_three_lap_leader_mt->phase();
         const auto old_laps = m_three_lap_leader_mt->completedLaps();
-        m_three_lap_leader_mt->update(snapshot);
+        bool ready = true;
+        if (m_sweep_mode) {
+            for (int i=1; i<5; ++i) {
+                const auto & peer_state = snapshot.agents[i];
+                ready = ready && m_sweep_ready[i-1] && peer_state.update_state
+                    && std::abs(snapshot.agents[0].timestamp-peer_state.timestamp) <= .25;
+            }
+        }
+        m_three_lap_leader_mt->update(snapshot,ready);
         if (old_laps != m_three_lap_leader_mt->completedLaps())
             RCLCPP_INFO(_node.get_logger(), "[Formation] mission lap=%u", m_three_lap_leader_mt->completedLaps());
         if (old_phase != m_three_lap_leader_mt->phase()) publishOrbitPhase(m_three_lap_leader_mt->phase());
@@ -299,7 +346,7 @@ void FormationMode::publishOrbitPhase(OrbitPhase phase)
     std_msgs::msg::UInt8 message;
     message.data = static_cast<std::uint8_t>(phase);
     m_orbit_phase_pub->publish(message);
-    const char * names[] = {"cruise", "acquire_orbit", "count_laps", "join", "hold"};
+    const char * names[] = {"cruise", "acquire_orbit", "count_laps", "join", "hold", "aligned"};
     RCLCPP_INFO(_node.get_logger(), "[Formation] mission phase=%s", names[message.data]);
 }
 
@@ -310,7 +357,13 @@ void FormationMode::onActivate()
         m_cruise_altitude_amsl, m_initial_course);
 
     /* main thread 는 V_desired 를 직접 건드리지 않음. rt_thread 에 재초기화 신호만 보냄. */
+    m_rejoining_mt2rt.store(false);
     m_orbit_mission_active_mt = true;
+    if (m_sweep_ready_pub) {
+        std_msgs::msg::UInt8 ready;
+        ready.data = m_orbit_mission_active_mt;
+        m_sweep_ready_pub->publish(ready);
+    }
     if (m_three_lap_leader_mt) {
         m_three_lap_leader_mt->reset();
         publishOrbitPhase(OrbitPhase::Cruise);
@@ -334,6 +387,11 @@ void FormationMode::onActivate()
 void FormationMode::onDeactivate()
 {
     m_orbit_mission_active_mt = false;
+    if (m_sweep_ready_pub) {
+        std_msgs::msg::UInt8 ready;
+        ready.data = m_orbit_mission_active_mt;
+        m_sweep_ready_pub->publish(ready);
+    }
     if (m_three_lap_leader_mt) publishOrbitPhase(OrbitPhase::Cruise);
     recordPublishedSetpoint(0.0F, 0.0F, false);
     RCLCPP_INFO(_node.get_logger(), "[Formation] 비활성화");
@@ -556,11 +614,17 @@ void FormationMode::publishAvoidanceSetpoint()
     collision_avoidance::selection::ManeuverBudgetTrace trace;
     if (m_budget_records) collision_avoidance::selection::stampBudgetTrace(trace);
     _fw_setpoint->update(sp);
-    if (m_leader_follower && m_leader_follower->orbitEnabled() && !m_orbit_override_published_mt) {
+    if (!m_orbit_override_published_mt && ((m_leader_follower && m_leader_follower->orbitEnabled())
+            || (!m_leader_follower && !m_point_convergence_test_mode))) {
         RCLCPP_INFO(_node.get_logger(), "[Formation] orbit command handoff avoidance");
         m_orbit_override_published_mt = true;
+        const auto phase = m_orbit_phase_mt2rt.load();
+        if (m_project_rejoin && (!m_leader_follower || (m_vehicle_id > 0
+            && (phase == OrbitPhase::Join || phase == OrbitPhase::Aligned)))) {
+            m_rejoining_mt2rt.store(true);
+        }
     }
-    recordPublishedSetpoint(v_cmd_ground, lateral_acceleration, true);
+    recordPublishedSetpoint(v_cmd_ground, lateral_acceleration, true, true);
     traceSetpoint(trace.wall_ns, trace.steady_ns, true, lateral_acceleration,
                   v_cmd_ground, v_cmd_eas);
     RCLCPP_WARN_THROTTLE(
@@ -572,7 +636,7 @@ void FormationMode::publishAvoidanceSetpoint()
 }
 
 void FormationMode::recordPublishedSetpoint(
-    float ground_speed, float lateral_acceleration, bool valid)
+    float ground_speed, float lateral_acceleration, bool valid, bool avoidance)
 {
     if (!m_published_setpoint_callback_mt
         || m_latest_self_state_timestamp_us_mt == 0) return;
@@ -594,6 +658,7 @@ void FormationMode::recordPublishedSetpoint(
     snapshot.input = {ground_speed, std::numeric_limits<double>::quiet_NaN(),
                       0.0, lateral_acceleration};
     snapshot.valid = valid;
+    snapshot.avoidance = avoidance;
     m_published_setpoint_callback_mt(snapshot);
 }
 
@@ -624,11 +689,15 @@ void FormationMode::traceSetpoint(
 void FormationMode::rt_loop()
 {
     bool first_push_done = false;
+    bool rejoin_reported = false;
+    collision_avoidance::guidance::LeaderFollowerGuidance::RejoinStats flock_stats{};
 
     while (m_rt_running_mt2rt.load()) {
         /* (0) 활성화 직후 재초기화 신호 처리 */
         if (m_reinit_vdesired_mt2rt.exchange(false)) {
             first_push_done = false;
+            rejoin_reported = false;
+            flock_stats = {};
             if (m_leader_follower) m_leader_follower->reset();
         }
 
@@ -697,13 +766,47 @@ void FormationMode::rt_loop()
             const bool was_joining = m_leader_follower->joining();
             std::optional<OrbitPhase> mission_phase;
             if (m_orbit_phase_pub || m_orbit_phase_sub) mission_phase = m_orbit_phase_mt2rt.load();
-            out = m_leader_follower->compute(snapshot, self_idx, height_setpoint, mission_phase);
+            const auto previous_stage = m_leader_follower->routeStage();
+            const auto previous_turns = m_leader_follower->ellipseTurns();
+            out = m_leader_follower->compute(snapshot, self_idx, height_setpoint, mission_phase,
+                                             m_rejoining_mt2rt.load());
+            if (m_project_rejoin && !rejoin_reported && mission_phase == OrbitPhase::Hold) {
+                const auto stats = m_leader_follower->rejoinStats();
+                RCLCPP_INFO(_node.get_logger(), "[Formation] rejoin evaluated=%u projected=%u infeasible=%u",
+                            stats.evaluated, stats.projected, stats.infeasible);
+                rejoin_reported = true;
+            }
+            const auto stage = m_leader_follower->routeStage();
+            if (previous_turns < 1. && m_leader_follower->ellipseTurns() >= 1.)
+                RCLCPP_INFO(_node.get_logger(), "[Formation] ellipse lap complete");
+            if (stage != previous_stage) {
+                using Guidance = collision_avoidance::guidance::LeaderFollowerGuidance;
+                const char * name = stage == Guidance::RouteStage::Straight ? "straight"
+                    : stage == Guidance::RouteStage::SCurve ? "s_curve"
+                    : stage == Guidance::RouteStage::Ellipse ? "ellipse" : "large_orbit";
+                const auto & r = m_leader_follower->route();
+                if (stage == Guidance::RouteStage::Ellipse)
+                    RCLCPP_INFO(_node.get_logger(), "[Formation] ellipse major=%.1f minor=%.1f bridge=%.1f",
+                                r.major_m, r.minor_m, r.bridge_m);
+                RCLCPP_INFO(_node.get_logger(), "[Formation] route=%s origin=%.4f,%.4f course=%.8f straight=%.1f curve=%.1f amplitude=%.1f radius=%.1f",
+                    name, r.north, r.east, r.course, r.straight_m, r.curve_m, r.amplitude_m, r.radius_m);
+            }
             if (!was_joining && m_leader_follower->joining())
-                RCLCPP_INFO(_node.get_logger(), "[Formation] cruise complete, rear slot pursuit started");
+                RCLCPP_INFO(_node.get_logger(), "[Formation] cruise complete, assigned slot pursuit started");
         } else if (m_point_convergence_test_mode) {
             out = m_point_convergence->computeFwSetpoint(self, height_setpoint);
         } else {
             out = m_flocking->computeFwSetpoint(self, m_others_buf_rt, num_others, height_setpoint);
+            if (m_rejoining_mt2rt.load()) {
+                const auto & p = m_flocking->parameters();
+                const auto status = collision_avoidance::guidance::projectFlockingRejoin(
+                    snapshot,self_idx,p.desired_distance,p.integration_dt,p.airspeed_min,p.airspeed_max,
+                    m_gravity*std::tan(p.max_roll_deg*static_cast<float>(M_PI/180.)),out);
+                using collision_avoidance::guidance::Projection;
+                ++flock_stats.evaluated;
+                if (status == Projection::Projected) ++flock_stats.projected;
+                if (status == Projection::Infeasible) ++flock_stats.infeasible;
+            }
         }
 
 
@@ -722,6 +825,10 @@ void FormationMode::rt_loop()
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (m_project_rejoin && !m_leader_follower) {
+        RCLCPP_INFO(_node.get_logger(), "[Formation] rejoin evaluated=%u projected=%u infeasible=%u",
+                    flock_stats.evaluated, flock_stats.projected, flock_stats.infeasible);
     }
 }
 

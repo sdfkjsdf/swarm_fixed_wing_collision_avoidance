@@ -21,7 +21,7 @@ TEST(ManeuverCombinationEvaluator, SafeEndpointsDoNotImplySafeAsynchronousReturn
     for (std::size_t k = 0; k < 7; ++k) covariance[k * 7 + k] = 0.01;
     std::array<ce::ReceivedTrajectoryIntent, 2> active, nominal;
     for (std::size_t aircraft = 0; aircraft < 2; ++aircraft) {
-        ce::PredictState state{0.0, 40.0 * aircraft, 100.0, 20.0, 0.0, 0.0, 0.0};
+        ce::PredictState state{0.0, 40.0F * aircraft, 100.0, 20.0, 0.0, 0.0, 0.0};
         ce::TrajectoryIntentPacket packet;
         ASSERT_TRUE(sender.buildForSelectedCandidate(1'000'000, 0, state, covariance, packet));
         ASSERT_TRUE(receiver.receive(packet, active[aircraft]));
@@ -44,19 +44,19 @@ namespace
 ce::ReceivedTrajectoryIntent linearIntent(
     std::uint64_t source_timestamp_us,
     std::uint8_t candidate_id,
-    double north_0,
-    double east_0,
-    double altitude,
-    double velocity_north,
-    double velocity_east,
-    double position_variance)
+    float north_0,
+    float east_0,
+    float altitude,
+    float velocity_north,
+    float velocity_east,
+    float position_variance)
 {
     ce::ReceivedTrajectoryIntent intent{};
     intent.source_timestamp_us = source_timestamp_us;
     intent.candidate_id = candidate_id;
     for (std::size_t index = 0; index < ce::kTrajectoryPointCount; ++index) {
-        const double time_s =
-            static_cast<double>(index) * ce::kTrajectoryIntentStepSeconds;
+        const float time_s =
+            static_cast<float>(index * ce::kTrajectoryIntentStepSeconds);
         const ce::PredictState mean{
             north_0 + velocity_north * time_s,
             east_0 + velocity_east * time_s,
@@ -931,4 +931,32 @@ TEST(ExhaustiveManeuverCombinationEvaluator, FiltersBeforeSevenBySevenAdSearch)
     EXPECT_TRUE(evaluation.best_combination.barrier_evaluated);
     EXPECT_TRUE(evaluation.best_combination.barrier_admissible);
     EXPECT_EQ(evaluation.best_combination.evaluated_pair_count, 1U);
+}
+
+TEST(ManeuverCombinationEvaluator, MinimumClearanceCanOccurAfterClosestRange)
+{
+    auto a = linearIntent(1'000'000, 0, 0, 0, 100, 20, 0, 0);
+    auto b = linearIntent(1'000'000, 1, 0, 24, 100, 20, 0.25, 0);
+    b.cone[44].position_covariance_ned[4] = 36.0F;
+    cs::ManeuverCombinationEvaluatorParams params;
+    cs::CombinationEvaluation closest, critical, reverse;
+    ASSERT_TRUE(cs::ManeuverCombinationEvaluator(params).evaluatePair(
+        1'000'000, a, b, closest));
+    EXPECT_TRUE(closest.feasible);
+    params.full_horizon_ad_enabled = true;
+    cs::ManeuverCombinationEvaluator evaluator(params);
+    ASSERT_TRUE(evaluator.evaluatePair(1'000'000, a, b, critical));
+    EXPECT_DOUBLE_EQ(critical.pmr_m, 24.0);
+    EXPECT_DOUBLE_EQ(critical.pmr_time_offset_s, 0.0);
+    EXPECT_NEAR(critical.ad_time_offset_s, 4.4, 1.e-9);
+    EXPECT_NEAR(critical.ad_range_m, 25.10, 1.e-5);
+    EXPECT_NEAR(critical.ad_m, 25.10 - 10.0 - 6.0 * std::sqrt(params.confidence_chi_squared), 1.e-5);
+    EXPECT_FALSE(critical.feasible);
+    ASSERT_TRUE(evaluator.evaluatePair(1'000'000, b, a, reverse));
+    EXPECT_DOUBLE_EQ(reverse.ad_m, critical.ad_m);
+    // The final shared sample may also control the decision.
+    b.cone[45].position_covariance_ned[4] = 49.0F;
+    ASSERT_TRUE(evaluator.evaluatePair(1'000'000, a, b, critical));
+    EXPECT_DOUBLE_EQ(critical.ad_time_offset_s, 4.5);
+    EXPECT_EQ(critical.evaluated_sample_count, 46u);
 }

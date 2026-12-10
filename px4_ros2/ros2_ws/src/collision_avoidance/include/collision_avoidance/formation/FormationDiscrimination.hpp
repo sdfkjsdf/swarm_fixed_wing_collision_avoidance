@@ -99,6 +99,10 @@ struct FormationUpdateInput
     double evaluation_timestamp_s{0.0};
     FormationKinematicState ownship{};
     FormationKinematicState threat{};
+    // Only the table abscissa is shifted. Closure and outer range use true geometry.
+    double lookup_reserve_m{};
+    // A positive target makes the lookup symmetric about the desired spacing.
+    double pair_target_m{};
 };
 
 struct FormationBoundaryLookup

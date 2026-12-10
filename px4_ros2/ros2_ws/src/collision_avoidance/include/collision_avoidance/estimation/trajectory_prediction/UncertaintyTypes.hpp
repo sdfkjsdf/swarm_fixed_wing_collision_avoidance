@@ -14,10 +14,10 @@ inline constexpr std::size_t kTrajectoryPointCount = 46;
 inline constexpr std::size_t kTrajectoryIntervalCount = kTrajectoryPointCount - 1;
 
 using PredictStateCovariance =
-    std::array<double, kPredictStateDimension * kPredictStateDimension>;
+    std::array<float, kPredictStateDimension * kPredictStateDimension>;
 using EstimatorBeliefCovariance =
-    std::array<double, kEstimatorBeliefDimension * kEstimatorBeliefDimension>;
-using PositionCovariance = std::array<double, 9>;
+    std::array<float, kEstimatorBeliefDimension * kEstimatorBeliefDimension>;
+using PositionCovariance = std::array<float, 9>;
 using PredictionInputTrajectory =
     std::array<PredictInput, kTrajectoryIntervalCount>;
 using PredictionMeanTrajectory =
@@ -25,15 +25,15 @@ using PredictionMeanTrajectory =
 
 struct EstimatorTrajectoryBelief
 {
-    std::array<double, 4> attitude_q{};
-    std::array<double, 3> velocity_ned{};
-    std::array<double, 3> position_ned{};
+    std::array<float, 4> attitude_q{};
+    std::array<float, 3> velocity_ned{};
+    std::array<float, 3> position_ned{};
     EstimatorBeliefCovariance covariance{};
 };
 
 struct TrajectoryConePoint
 {
-    double time_offset_s{0.0};
+    float time_offset_s{0.0F};
     PredictState mean{};
     PredictStateCovariance state_covariance{};
     PositionCovariance position_covariance_ned{};
@@ -44,13 +44,13 @@ using TrajectoryCone = std::array<TrajectoryConePoint, kTrajectoryPointCount>;
 struct UncertaintyParams
 {
     // Continuous-time diagonal process-noise spectral density in predictor-state order.
-    std::array<double, kPredictStateDimension> process_noise_diagonal{
-        0.25, 0.25, 0.25, 0.04, 0.001, 0.04, 0.001};
+    std::array<float, kPredictStateDimension> process_noise_diagonal{
+        0.25F, 0.25F, 0.25F, 0.04F, 0.001F, 0.04F, 0.001F};
 
-    std::array<double, kPredictStateDimension> finite_difference_step{
-        1.0e-3, 1.0e-3, 1.0e-3, 1.0e-3, 1.0e-5, 1.0e-3, 1.0e-5};
+    std::array<float, kPredictStateDimension> finite_difference_step{
+        1.0e-2F, 1.0e-2F, 1.0e-2F, 1.0e-2F, 1.0e-3F, 1.0e-2F, 1.0e-3F};
 
-    double covariance_diagonal_floor{1.0e-10};
+    float covariance_diagonal_floor{1.0e-10F};
 };
 
 }  // namespace collision_avoidance::estimation

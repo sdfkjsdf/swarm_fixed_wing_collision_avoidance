@@ -105,16 +105,16 @@ int main(int argc, char * argv[])
 
     UncertaintyParams uncertainty_params;
     uncertainty_params.process_noise_diagonal = {
-        node->get_parameter("uncertainty.q_pn").as_double(),
-        node->get_parameter("uncertainty.q_pe").as_double(),
-        node->get_parameter("uncertainty.q_h").as_double(),
-        node->get_parameter("uncertainty.q_v").as_double(),
-        node->get_parameter("uncertainty.q_psi").as_double(),
-        node->get_parameter("uncertainty.q_hdot").as_double(),
-        node->get_parameter("uncertainty.q_phi").as_double()};
-    const double q_scale =
-        node->get_parameter("uncertainty.q_scale").as_double();
-    for (double & value : uncertainty_params.process_noise_diagonal) {
+        static_cast<float>(node->get_parameter("uncertainty.q_pn").as_double()),
+        static_cast<float>(node->get_parameter("uncertainty.q_pe").as_double()),
+        static_cast<float>(node->get_parameter("uncertainty.q_h").as_double()),
+        static_cast<float>(node->get_parameter("uncertainty.q_v").as_double()),
+        static_cast<float>(node->get_parameter("uncertainty.q_psi").as_double()),
+        static_cast<float>(node->get_parameter("uncertainty.q_hdot").as_double()),
+        static_cast<float>(node->get_parameter("uncertainty.q_phi").as_double())};
+    const float q_scale =
+        static_cast<float>(node->get_parameter("uncertainty.q_scale").as_double());
+    for (float & value : uncertainty_params.process_noise_diagonal) {
         value *= q_scale;
     }
     auto cone_publisher = std::make_shared<BeliefConePublisher>(
@@ -157,7 +157,7 @@ int main(int argc, char * argv[])
         node->create_publisher<trajectory_prediction_hils::msg::TrajectoryPredictionDebug>(
             topic_namespace + "/testing/trajectory_prediction_debug",
             rclcpp::SensorDataQoS());
-    const double dt = 1.0 / predict_rate;
+    const float dt = static_cast<float>(1.0 / predict_rate);
     const auto timer_period = std::chrono::microseconds(
         static_cast<std::int64_t>(1.0e6 / predict_call));
     auto timer = node->create_wall_timer(
@@ -169,7 +169,7 @@ int main(int argc, char * argv[])
             const auto & candidate = test_mode->candidate();
             const PredictInput input{
                 candidate.ground_speed,
-                test_mode->baselineAltitude(),
+                static_cast<float>(test_mode->baselineAltitude()),
                 0.0,
                 candidate.lateral_acceleration};
             PredictionInputTrajectory inputs;

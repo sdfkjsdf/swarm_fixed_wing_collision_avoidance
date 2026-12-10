@@ -19,11 +19,24 @@ MIN_DISTANCE = 10.0  # initial centre-to-centre distance, not an AD test
 PROTOCOL = "standard_vtol_random_xy_v1"
 
 
+SWEEP = "parallel_sweep"
+COURSE = math.radians(35.)
+GAP = (310., 365.)
 INBOUND = "three_lap_inbound"
+OUTWARD = "diverging_departure"
+OUTWARD_RANGE = (140., 315.)
 INBOUND_RANGE = (6800., 7800.)
 
 
 def protocol_metadata(pattern="disk"):
+    if pattern == SWEEP:
+        return dict(protocol="parallel_sweep_v1", leader_east_north_m=list(CENTER),
+                    adjacent_east_gap_m=list(GAP), spawn_z_m=HEIGHT,
+                    min_distance_m=300., course_rad=COURSE)
+    if pattern == OUTWARD:
+        return dict(protocol="diverging_departure_v1", centre_east_north_m=list(CENTER),
+                    spawn_range_m=list(OUTWARD_RANGE), spawn_z_m=HEIGHT,
+                    min_distance_exclusive_m=MIN_DISTANCE)
     if pattern == INBOUND:
         return dict(protocol="three_lap_inbound_v1", centre_east_north_m=list(CENTER),
                     leader_radius_m=RADIUS, follower_range_m=list(INBOUND_RANGE),
@@ -83,10 +96,38 @@ def inbound_case(seed, case_id):
     )
 
 
+def outward_case(seed, case_id):
+    rng = random.Random(seed)
+    sectors = rng.sample(range(5), 5)
+    rotation = rng.uniform(-math.pi, math.pi)
+    points, courses = [], []
+    for sector in sectors:
+        bearing = rotation + (sector + rng.uniform(-.29, .29)) * 2 * math.pi / 5
+        radius = rng.uniform(*OUTWARD_RANGE)
+        east = round(CENTER[0] + radius * math.sin(bearing), 3)
+        north = round(CENTER[1] + radius * math.cos(bearing), 3)
+        points.append([east, north])
+        courses.append(math.atan2(east - CENTER[0], north - CENTER[1]))
+    return dict(case_id=case_id, seed=seed, east_north_m=points, courses_rad=courses,
+                spawn_min_distance_m=round(min_distance(points), 6))
+
+
+def sweep_case(seed, case_id):
+    rng = random.Random(seed)
+    # Right edge leader, ordered outer-to-inner offsets matching the final V.
+    east, north = CENTER
+    points = [list(CENTER)] + [None]*4
+    for aircraft in (2, 1, 3, 4):
+        east -= rng.uniform(*GAP)
+        points[aircraft] = [round(east, 3), round(north+rng.uniform(-25., 25.), 3)]
+    return dict(case_id=case_id, seed=seed, east_north_m=points, courses_rad=[COURSE]*5,
+                spawn_min_distance_m=round(min_distance(points), 6))
+
+
 def make_plan(first_seed, count, pattern="disk"):
     if count < 1:
         raise ValueError("count must be positive")
-    draw = inbound_case if pattern == INBOUND else make_case
+    draw = {"disk": make_case, INBOUND: inbound_case, OUTWARD: outward_case, SWEEP: sweep_case}[pattern]
     return {**protocol_metadata(pattern), "cases": [draw(first_seed+i, i+1) for i in range(count)]}
 
 
@@ -110,18 +151,31 @@ def prepare(plan, case_id, output, pattern="disk"):
             or round(min_distance(points), 6) != case["spawn_min_distance_m"]):
         raise ValueError("invalid initial positions or separation")
     radii = [math.dist(p,CENTER) for p in points]
-    if pattern == INBOUND:
+    if pattern == SWEEP:
+        if min_distance(points) < 300. or case != sweep_case(case["seed"], case_id):
+            raise ValueError("invalid parallel sweep layout or headings")
+    elif pattern == INBOUND:
         courses = case.get("courses_rad", [])
         if (radii[0] > RADIUS or any(not INBOUND_RANGE[0]-.001 <= r <= INBOUND_RANGE[1]+.001 for r in radii[1:])
                 or len(courses)!=5 or not all(math.isfinite(c) and abs(c)<=math.pi for c in courses)):
             raise ValueError("invalid inbound cruise layout or course")
+    elif pattern == OUTWARD:
+        courses = case.get("courses_rad", [])
+        expected = [math.atan2(e-CENTER[0], n-CENTER[1]) for e,n in points]
+        if (any(not OUTWARD_RANGE[0]-.001 <= r <= OUTWARD_RANGE[1]+.001 for r in radii)
+                or courses != expected):
+            raise ValueError("invalid outward departure positions or headings")
     elif any(r>RADIUS for r in radii):
         raise ValueError("invalid disk layout")
     spawn = {"total_agent_num": 5, "spawn_positions": {
         f"px4_{i}": dict(x=float(x), y=float(y), z=HEIGHT) for i, (x, y) in enumerate(points)}}
     coord = yaml.safe_load((CONFIG / "coordinate_point_convergence.yaml").read_text())
     ros = coord["coordinate_transformer_node"]["ros__parameters"]
-    if pattern == INBOUND:
+    if pattern in (OUTWARD, SWEEP):
+        # Gazebo uses counterclockwise yaw from east. PX4 courses run clockwise from north.
+        for i, course in enumerate(case["courses_rad"]):
+            spawn["spawn_positions"][f"px4_{i}"]["yaw"] = round(math.pi/2 - course, 7)
+    if pattern in (INBOUND, OUTWARD, SWEEP):
         ros["transform_mode"] = "px4_map_reference"
     for axis in "xyz":
         ros["spawn_offset_"+axis] = [p[axis] for p in spawn["spawn_positions"].values()]
@@ -145,7 +199,7 @@ def main():
     use.add_argument("--case", type=int, required=True)
     use.add_argument("--output", type=Path, required=True)
     for cmd in (create,use):
-        cmd.add_argument("--pattern",choices=("disk",INBOUND),default="disk")
+        cmd.add_argument("--pattern",choices=("disk",INBOUND,OUTWARD,SWEEP),default="disk")
     args = parser.parse_args()
     try:
         if args.action == "plan":

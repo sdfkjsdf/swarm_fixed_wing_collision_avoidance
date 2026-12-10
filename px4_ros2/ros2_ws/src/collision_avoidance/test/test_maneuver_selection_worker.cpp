@@ -95,9 +95,9 @@ TEST(OrderedSpscInbox, ConcurrentProducerPreservesOrderWithoutUnboundedDrain)
 // These fixtures use the existing public worker queue and production propagator.
 namespace {
 cs::ManeuverSelectionPublishedSetpointSnapshot publishedInput(
-    std::uint64_t stamp, double alat, double speed = 20.0, bool valid = true)
+    std::uint64_t stamp, float alat, float speed = 20.0F, bool valid = true)
 {
-    return {stamp, {speed, std::numeric_limits<double>::quiet_NaN(), 0.0, alat}, valid};
+    return {stamp, {speed, std::numeric_limits<float>::quiet_NaN(), 0.0F, alat}, valid};
 }
 
 void expectPacketInitialState(
@@ -239,10 +239,10 @@ namespace
 
 cs::ManeuverSelectionBeliefSnapshot beliefSnapshot(
     std::uint64_t timestamp_us,
-    double north,
-    double east,
-    double velocity_north,
-    double velocity_east)
+    float north,
+    float east,
+    float velocity_north,
+    float velocity_east)
 {
     cs::ManeuverSelectionBeliefSnapshot snapshot;
     snapshot.timestamp_us = timestamp_us;
@@ -1824,7 +1824,7 @@ TEST(ManeuverEvaluationWorker, FrozenGraphStartsCandidatesAfterHeldExecution)
     ce::TrajectoryUncertainty uncertainty;
     auto reference = std::make_unique<cs::MultiAircraftExhaustiveCandidateIntentSets>();
     for (int v = 0; v < 2; ++v) {
-        ce::PredictState state{30.0 * v, 10.0 * v, 100, 20, 3.0 * v, 0, .3};
+        ce::PredictState state{30.0F * v, 10.0F * v, 100, 20, 3.0F * v, 0, .3};
         state.phi_setpoint = -.2;
         ce::PredictStateCovariance covariance{};
         for (int k = 0; k < 7; ++k) covariance[k * 7 + k] = .01;
@@ -2180,11 +2180,12 @@ TEST(ManeuverSelectionWorker, IndependentlySelectsAndRequestsActivation)
     EXPECT_EQ(second_output.decision.local_selection_epoch, 12U);
 }
 
-TEST(ManeuverSelectionWorker, FormationGateSuppressesOnlyNewAmacActivation)
+static void verifyFormationActivationGate(bool clearance_table)
 {
-    const auto formation_params = [](const int vehicle_id) {
+    const auto formation_params = [clearance_table](const int vehicle_id) {
         auto value = params(vehicle_id);
         value.formation_discrimination_enabled = true;
+        value.formation_clearance_table = clearance_table;
         value.formation_target_separation_m = 1000.0;
         value.formation_aggregation_policy = collision_avoidance::formation::
             FormationAggregationPolicy::PerThreatExemptionOnly;
@@ -2242,11 +2243,28 @@ TEST(ManeuverSelectionWorker, FormationGateSuppressesOnlyNewAmacActivation)
         ASSERT_TRUE(output.has_decision);
         EXPECT_LT(output.decision.ad_m, 0.0);
         EXPECT_TRUE(output.decision.formation_evaluated);
+        if (clearance_table) {
+            EXPECT_FALSE(output.decision.post_release_safe);
+            EXPECT_FALSE(output.decision.formation_inhibit);
+            EXPECT_EQ(output.decision.formation_inhibited_threat_mask, 0U);
+            EXPECT_TRUE(output.decision.activation_requested);
+            continue;
+        }
         EXPECT_TRUE(output.decision.formation_inhibit);
         EXPECT_FALSE(output.decision.formation_allow_new_activation);
         EXPECT_NE(output.decision.formation_inhibited_threat_mask, 0U);
         EXPECT_FALSE(output.decision.activation_requested);
     }
+}
+
+TEST(ManeuverSelectionWorker, FormationGateSuppressesOnlyNewAmacActivation)
+{
+    verifyFormationActivationGate(false);
+}
+
+TEST(ManeuverSelectionWorker, ClearanceTableCannotSuppressUnsafeOrMissingJointRollout)
+{
+    verifyFormationActivationGate(true);
 }
 
 TEST(ManeuverSelectionWorker,
@@ -2379,10 +2397,17 @@ TEST(ManeuverSelectionWorker, MonitorsActivationBetweenSelectionEvents)
     EXPECT_EQ(second_output.decision.local_selection_epoch, selected_epoch);
 }
 
-static void verifyCoordinatedNominalReturn(int peer_gate)
+static void verifyCoordinatedNominalReturn(int peer_gate, bool formation_profile = false)
 {
     auto first_params = params();
     auto second_params = params(1);
+    if (formation_profile) {
+        for (auto * config : {&first_params, &second_params}) {
+            config->evaluator_params.full_horizon_ad_enabled = true;
+            config->release_margin_m = 1.0;
+            config->release_dwell_us = 250'000;
+        }
+    }
     ASSERT_FALSE(first_params.v4_safe_control_enabled);
     ASSERT_FALSE(second_params.v4_safe_control_enabled);
     auto first_storage = std::make_unique<cs::ManeuverSelectionWorker>(first_params);
@@ -2434,7 +2459,7 @@ static void verifyCoordinatedNominalReturn(int peer_gate)
 
     bool first_ended = false;
     bool second_ended = false;
-    for (std::size_t step = 0; step < 8; ++step) {
+    for (std::size_t step = 0; step < (formation_profile ? 13U : 8U); ++step) {
         const std::uint64_t timestamp_us =
             start + 300'000ULL + step * 50'000ULL;
         ASSERT_TRUE(first.pushNominalSetpoint(
@@ -2489,6 +2514,12 @@ static void verifyCoordinatedNominalReturn(int peer_gate)
             EXPECT_FALSE(first_output.decision.post_release_peer_confirmed);
             EXPECT_FALSE(second_output.decision.post_release_peer_confirmed);
         }
+        if (formation_profile && step <= last_blocked_step + 5U) {
+            // At 50 ms per update, the first five good samples only
+            // span 200 ms. Permission at a single instant cannot release.
+            EXPECT_TRUE(first_output.decision.activation_requested);
+            EXPECT_TRUE(second_output.decision.activation_requested);
+        }
         exchangePackets(first, second, first_output, second_output);
         first_ended = first_ended
             || first_output.decision.activation_just_ended;
@@ -2515,6 +2546,11 @@ static void verifyCoordinatedNominalReturn(int peer_gate)
     EXPECT_EQ(
         second_output.decision.deactivation_reason,
         cs::ManeuverDeactivationReason::CoordinatedNominalReturnSafe);
+}
+
+TEST(ManeuverSelectionWorker, FormationDwellStartsAfterPeerConfirmation)
+{
+    verifyCoordinatedNominalReturn(1, true);
 }
 
 TEST(ManeuverSelectionWorker, DeactivatesOnlyAfterCoordinatedNominalReturnIsSafe)
@@ -2685,8 +2721,8 @@ TEST(ManeuverSelectionWorker, ReleaseCannotEnterAnAlreadyTriggeredSelectedBest)
     for (std::size_t i = 0; i < 7; ++i) covariance[i * 7 + i] = .01;
     ce::PredictState other_state{};
     bool found = false;
-    for (const double heading : {1.5707963267948966, -1.5707963267948966,
-                                 3.141592653589793}) {
+    for (const float heading : {1.5707963267948966F, -1.5707963267948966F,
+                                3.141592653589793F}) {
         if (found) break;
         std::array<ce::PredictState, 46> first_curve{}, second_curve{};
         predictor.predict(ce::PredictState{0, 0, 100, 20, 0, 0, 0},

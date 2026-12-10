@@ -3,6 +3,11 @@
     # Shared AMAC policy for both local HILS workers and onboard workers.
     # Numerical superiority margins are project values because the public
     # Auto ACAS sources do not disclose them.
+    # Formation SITL tuning. Keep immediate entry at AD < 0. Confirm the
+    # return for one candidate refresh, across the whole common horizon.
+    amac_full_horizon_ad_enabled: true
+    amac_release_margin_m: 1.0
+    amac_release_dwell_ms: 250
     amac_active_switching_enabled: true
     amac_active_switch_cost_margin: 0.01
     amac_active_switch_minimum_ad_margin_m: 1.0

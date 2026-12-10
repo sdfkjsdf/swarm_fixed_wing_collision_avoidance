@@ -10,8 +10,10 @@ namespace collision_avoidance::estimation
 namespace
 {
 
-constexpr std::array<double, kManeuverCandidateCount> kCandidateRollDegrees{
-    -50.0, -30.0, -15.0, 0.0, 15.0, 30.0, 50.0};
+constexpr std::array<float, kManeuverCandidateCount> kCandidateRollDegrees{
+    -50.0F, -30.0F, -15.0F, 0.0F, 15.0F, 30.0F, 50.0F};
+
+constexpr float kPredictionStepSeconds = static_cast<float>(kTrajectoryIntentStepSeconds);
 
 bool finiteState(const PredictState & state) noexcept
 {
@@ -33,10 +35,10 @@ std::array<float, kTrajectoryIntentInputDimension> encodeInput(
     const PredictInput & input) noexcept
 {
     return {
-        static_cast<float>(input.V_cmd),
-        static_cast<float>(input.h_cmd),
-        static_cast<float>(input.h_dot_cmd),
-        static_cast<float>(input.a_lat_cmd)};
+        input.V_cmd,
+        input.h_cmd,
+        input.h_dot_cmd,
+        input.a_lat_cmd};
 }
 
 PredictInput decodeInput(
@@ -73,13 +75,13 @@ std::array<float, kPredictStateDimension> encodeState(
     const PredictState & state) noexcept
 {
     return {
-        static_cast<float>(state.p_n),
-        static_cast<float>(state.p_e),
-        static_cast<float>(state.h),
-        static_cast<float>(state.V),
-        static_cast<float>(state.psi),
-        static_cast<float>(state.h_dot),
-        static_cast<float>(state.phi)};
+        state.p_n,
+        state.p_e,
+        state.h,
+        state.V,
+        state.psi,
+        state.h_dot,
+        state.phi};
 }
 
 PredictState decodeState(
@@ -90,20 +92,9 @@ PredictState decodeState(
         state[4], state[5], state[6]};
 }
 
-PredictStateCovariance decodeCovariance(
-    const std::array<float,
-        kPredictStateDimension * kPredictStateDimension> & covariance) noexcept
-{
-    PredictStateCovariance decoded{};
-    std::transform(
-        covariance.begin(), covariance.end(), decoded.begin(),
-        [](float value) { return static_cast<double>(value); });
-    return decoded;
-}
-
 bool stateFromPoseVelocity(
     const PoseVel & pose_velocity,
-    double roll,
+    float roll,
     PredictState & state) noexcept
 {
     if (!pose_velocity.pos.allFinite() || !pose_velocity.vel.allFinite()
@@ -111,12 +102,12 @@ bool stateFromPoseVelocity(
         return false;
     }
 
-    const double velocity_north = pose_velocity.vel.x();
-    const double velocity_east = pose_velocity.vel.y();
-    const double velocity_down = pose_velocity.vel.z();
-    const double horizontal_speed = std::hypot(velocity_north, velocity_east);
-    const double speed = std::hypot(horizontal_speed, velocity_down);
-    if (!(horizontal_speed > 1.0e-6) || !std::isfinite(speed)) {
+    const float velocity_north = pose_velocity.vel.x();
+    const float velocity_east = pose_velocity.vel.y();
+    const float velocity_down = pose_velocity.vel.z();
+    const float horizontal_speed = std::hypot(velocity_north, velocity_east);
+    const float speed = std::hypot(horizontal_speed, velocity_down);
+    if (!(horizontal_speed > 1.0e-6F) || !std::isfinite(speed)) {
         return false;
     }
 
@@ -141,18 +132,18 @@ const PredictInput * ManeuverCandidateTable::find(
 }
 
 ManeuverCandidateTable makeLevelTurnCandidateTable(
-    double raw_ground_speed_command,
-    double height_command,
-    double gravity) noexcept
+    float raw_ground_speed_command,
+    float height_command,
+    float gravity) noexcept
 {
     ManeuverCandidateTable table;
-    constexpr double degrees_to_radians = M_PI / 180.0;
+    constexpr float degrees_to_radians = static_cast<float>(M_PI) / 180.0F;
     for (std::size_t index = 0; index < table.inputs.size(); ++index) {
-        const double roll = kCandidateRollDegrees[index] * degrees_to_radians;
+        const float roll = kCandidateRollDegrees[index] * degrees_to_radians;
         table.inputs[index] = {
             raw_ground_speed_command,
             height_command,
-            0.0,
+            0.0F,
             gravity * std::tan(roll)};
     }
     return table;
@@ -212,15 +203,14 @@ bool TrajectoryIntentSender::buildForCandidateInput(
 
     PredictState rollout_initial_state = initial_state;
     // Use exactly the transmitted command-filter seed on both sides.
-    const float initial_roll_setpoint = static_cast<float>(
-        std::isfinite(initial_state.phi_setpoint)
-            ? initial_state.phi_setpoint : initial_state.phi);
+    const float initial_roll_setpoint = std::isfinite(initial_state.phi_setpoint)
+        ? initial_state.phi_setpoint : initial_state.phi;
     rollout_initial_state.phi_setpoint = initial_roll_setpoint;
     PredictionMeanTrajectory predicted_mean{};
     m_predictor.predict(
         rollout_initial_state,
         transmitted_input,
-        kTrajectoryIntentStepSeconds,
+        kPredictionStepSeconds,
         predicted_mean);
     const TrajectorySample compressed_mean =
         m_predictor.extractKeySamples(predicted_mean);
@@ -237,11 +227,7 @@ bool TrajectoryIntentSender::buildForCandidateInput(
         candidate_id, encoded_input);
     candidate_packet.initial_state = encodeState(initial_state);
     candidate_packet.initial_roll_setpoint_rad = initial_roll_setpoint;
-    std::transform(
-        initial_covariance.begin(),
-        initial_covariance.end(),
-        candidate_packet.initial_covariance.begin(),
-        [](double value) { return static_cast<float>(value); });
+    candidate_packet.initial_covariance = initial_covariance;
     candidate_packet.compressed_mean = compressed_mean;
     packet = candidate_packet;
     return true;
@@ -262,8 +248,7 @@ bool TrajectoryIntentReceiver::receive(
     const PredictInput input = decodeInput(packet.candidate_input);
     PredictState initial_state = decodeState(packet.initial_state);
     initial_state.phi_setpoint = packet.initial_roll_setpoint_rad;
-    const PredictStateCovariance initial_covariance =
-        decodeCovariance(packet.initial_covariance);
+    const auto & initial_covariance = packet.initial_covariance;
     if (packet.candidate_id >= kManeuverCandidateCount
         || packet.candidate_set_size == 0
         || packet.candidate_set_size > kManeuverCandidateCount
@@ -284,8 +269,7 @@ bool TrajectoryIntentReceiver::receive(
     PredictionMeanTrajectory reconstructed_mean{};
     PredictState roll_state = initial_state;
     for (std::size_t point = 0; point < kTrajectoryPointCount; ++point) {
-        const float time_s = static_cast<float>(
-            static_cast<double>(point) * kTrajectoryIntentStepSeconds);
+        const float time_s = static_cast<float>(point) * kPredictionStepSeconds;
         const PoseVel pose_velocity = m_reconstructor.reconstruct(time_s);
         if (!stateFromPoseVelocity(
                 pose_velocity, roll_state.phi, reconstructed_mean[point])) {
@@ -294,7 +278,7 @@ bool TrajectoryIntentReceiver::receive(
         reconstructed_mean[point].phi_setpoint = roll_state.phi_setpoint;
         if (point + 1 < kTrajectoryPointCount) {
             roll_state = m_predictor.stepRK4(
-                roll_state, input, kTrajectoryIntentStepSeconds);
+                roll_state, input, kPredictionStepSeconds);
         }
     }
 
@@ -312,7 +296,7 @@ bool TrajectoryIntentReceiver::receive(
     candidate_received.source_execution_input_available =
         packet.source_execution_input_available
         && usableInput(candidate_received.source_execution_input)
-        && candidate_received.source_execution_input.V_cmd > 0.0;
+        && candidate_received.source_execution_input.V_cmd > 0.0F;
     candidate_received.reconstructed_mean = reconstructed_mean;
     PredictionInputTrajectory inputs{};
     inputs.fill(input);
@@ -321,7 +305,7 @@ bool TrajectoryIntentReceiver::receive(
             reconstructed_mean,
             initial_covariance,
             inputs,
-            kTrajectoryIntentStepSeconds,
+            kPredictionStepSeconds,
             candidate_received.cone)) {
         return false;
     }
@@ -345,7 +329,7 @@ bool TrajectoryIntentReceiver::executionStateAt(
         if (!intent.source_execution_input_available
             || !m_uncertainty.compensateFusionHorizonDelay(
                 m_predictor, intent.source_execution_input,
-                static_cast<double>(timestamp_us - intent.source_timestamp_us) * 1e-6,
+                static_cast<float>(timestamp_us - intent.source_timestamp_us) * 1e-6F,
                 aligned_state, aligned_covariance)) {
             return false;
         }

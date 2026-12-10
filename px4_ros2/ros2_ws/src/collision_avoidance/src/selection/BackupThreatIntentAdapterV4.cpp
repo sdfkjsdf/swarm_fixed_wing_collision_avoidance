@@ -39,12 +39,12 @@ estimation::PredictState interpolateState(
     lower = std::min(lower, estimation::kTrajectoryPointCount - 1);
     const std::size_t upper = std::min(
         lower + 1, estimation::kTrajectoryPointCount - 1);
-    const double alpha = lower == upper
-        ? 0.0
-        : std::clamp(
-            fractional_index - static_cast<double>(lower), 0.0, 1.0);
-    const auto blend = [alpha](double lhs, double rhs) noexcept {
-        return (1.0 - alpha) * lhs + alpha * rhs;
+    const float alpha = lower == upper
+        ? 0.0F
+        : static_cast<float>(std::clamp(
+            fractional_index - static_cast<double>(lower), 0.0, 1.0));
+    const auto blend = [alpha](float lhs, float rhs) noexcept {
+        return (1.0F - alpha) * lhs + alpha * rhs;
     };
     const auto & first = trajectory[lower];
     const auto & second = trajectory[upper];
@@ -54,7 +54,7 @@ estimation::PredictState interpolateState(
         blend(first.h, second.h),
         blend(first.V, second.V),
         first.psi + alpha * std::remainder(
-            second.psi - first.psi, 2.0 * std::acos(-1.0)),
+            second.psi - first.psi, 2.0F * std::acos(-1.0F)),
         blend(first.h_dot, second.h_dot),
         blend(first.phi, second.phi)};
 }

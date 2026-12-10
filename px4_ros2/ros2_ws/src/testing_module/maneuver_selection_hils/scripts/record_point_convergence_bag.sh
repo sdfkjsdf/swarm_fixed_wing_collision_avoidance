@@ -13,6 +13,11 @@ for vehicle in 0 1 2 3 4; do
         "/px4_${vehicle}/fmu/out/vehicle_attitude"
         "/px4_${vehicle}/fmu/out/vtol_vehicle_status"
     )
+    if [[ "${RECORD_DEPENDENCY_RETURN:-false}" == "true" ]]; then
+        TOPICS+=("/common/px4_${vehicle}/return_dependency")
+    elif [[ "${RECORD_JOINT_RETURN:-false}" == "true" ]]; then
+        TOPICS+=("/common/px4_${vehicle}/return_coordination")
+    fi
     if [[ "${MASD_DIAGNOSTICS_ENABLED:-false}" == "true" ]]; then
         TOPICS+=(
             "/common/px4_${vehicle}/maneuver_budget_trace"
@@ -23,6 +28,13 @@ for vehicle in 0 1 2 3 4; do
         )
     fi
 done
+
+# A test-only interface overlay must be selected after the workspace setup.
+if [[ ( "${RECORD_JOINT_RETURN:-false}" == "true" || "${RECORD_DEPENDENCY_RETURN:-false}" == "true" ) && -n "${JOINT_RETURN_OVERLAY:-}" ]]; then
+    export AMENT_PREFIX_PATH="${JOINT_RETURN_OVERLAY}:${AMENT_PREFIX_PATH:-}"
+    export LD_LIBRARY_PATH="${JOINT_RETURN_OVERLAY}/lib:${LD_LIBRARY_PATH:-}"
+    export PYTHONPATH="${JOINT_RETURN_OVERLAY}/lib/rosidl_generator_py:${PYTHONPATH:-}"
+fi
 
 exec ros2 bag record \
     --storage sqlite3 \

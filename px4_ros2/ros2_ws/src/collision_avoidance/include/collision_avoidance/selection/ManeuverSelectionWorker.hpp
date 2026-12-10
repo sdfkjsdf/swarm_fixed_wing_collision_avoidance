@@ -21,6 +21,10 @@
 #include <collision_avoidance/selection/BackupControlInterpolatorV4.hpp>
 #include <collision_avoidance/selection/BackupThreatIntentAdapterV4.hpp>
 #include <collision_avoidance/selection/ManeuverActivationController.hpp>
+#include <collision_avoidance/selection/ReturnBarrier.hpp>
+#include <collision_avoidance/selection/DependencyReturn.hpp>
+#include <collision_avoidance/selection/CpaGuardReturn.hpp>
+#include <collision_avoidance/common/StoppedRecordBuffer.hpp>
 #include <collision_avoidance/selection/ManeuverCombinationEvaluator.hpp>
 #include <collision_avoidance/selection/ManeuverBudgetTrace.hpp>
 #include <collision_avoidance/common/StoppedRecordBuffer.hpp>
@@ -96,6 +100,11 @@ struct ManeuverSelectionWorkerParams
     bool active_switching_enabled{false};
     double active_switch_cost_margin{0.0};
     double active_switch_minimum_ad_margin_m{0.0};
+    double release_margin_m{0.0};
+    std::uint64_t release_dwell_us{0};
+    bool joint_return_enabled{false};
+    bool dependency_return_enabled{false};
+    bool cpa_guard_return_enabled{false};
     ManeuverExecutionPolicy execution_policy{
         ManeuverExecutionPolicy::AmacAdThreshold};
     bool exhaustive_test_mode{false};
@@ -120,6 +129,8 @@ struct ManeuverSelectionWorkerParams
     // explicitly calibrated profile is supplied. It gates only new AMAC
     // activations and is independent of nominal-return termination and Mode B.
     bool formation_discrimination_enabled{false};
+    // Use remaining spacing tolerance for lookup and require a fresh, safe joint nominal rollout.
+    bool formation_clearance_table{false};
     formation::FormationBoundaryConfig formation_boundary_config{};
     formation::FormationAggregationPolicy formation_aggregation_policy{
         formation::FormationAggregationPolicy::PerThreatExemptionOnly};
@@ -183,6 +194,7 @@ struct ManeuverSelectionPublishedSetpointSnapshot
     // false marks a gap, e.g. mode exit or a course-controlled fallback whose
     // realized lateral-acceleration command is not available here.
     bool valid{false};
+    bool avoidance{false};
 };
 
 struct ManeuverSelectionDecision
@@ -215,6 +227,7 @@ struct ManeuverSelectionDecision
         std::numeric_limits<double>::quiet_NaN()};
     std::uint64_t post_release_evaluation_timestamp_us{0};
     bool post_release_peer_confirmed{false};
+    bool cpa_clear{false};
     bool safe_rejoin_active{false};
     bool safe_rejoin_objective_applied{false};
     double selected_nominal_rejoin_cost{
@@ -520,6 +533,8 @@ struct ManeuverSelectionWorkerOutput
     std::size_t intent_packet_count{0};
     ManeuverSelectionDecision decision{};
     bool has_decision{false};
+    ReturnReport return_report{};
+    DependencyReport dependency_report{};
 };
 
 class ManeuverSelectionWorker
@@ -562,6 +577,8 @@ public:
     bool pushRemoteIntent(
         int remote_vehicle_id,
         const estimation::TrajectoryIntentPacket & packet) noexcept;
+    bool pushDependencyReport(int id, const DependencyReport & report) noexcept;
+    bool pushReturnReport(int id, const ReturnReport & report) noexcept;
     bool pushRemoteDecision(
         int remote_vehicle_id,
         const ManeuverSelectionPeerDecision & decision) noexcept;
@@ -596,6 +613,8 @@ private:
         NominalSetpoint,
         PublishedSetpoint,
         RemoteDecision,
+        ReturnVote,
+        DependencyVote,
     };
 
     struct WorkerInput
@@ -609,6 +628,8 @@ private:
         ManeuverSelectionNominalSetpointSnapshot nominal{};
         ManeuverSelectionPublishedSetpointSnapshot published{};
         ManeuverSelectionPeerDecision decision{};
+        ReturnReport vote{};
+        DependencyReport dependency{};
     };
 
     bool enqueueInput(const WorkerInput & input) noexcept;
@@ -788,6 +809,9 @@ private:
         // A valid activation sample supplies every currently active peer here.
         std::array<const estimation::ReceivedTrajectoryIntent *,
             kMaximumSelectionAircraft> active_peer_intents{};
+        DependencyReport evidence{};
+        std::array<std::uint64_t, kMaximumSelectionAircraft> state_stamps{};
+        bool reverse_safe{false};
         bool attempted{false};
         bool valid{false};
     };
@@ -798,6 +822,9 @@ private:
         // Both all-nominal and ownship-return/active-peer checks have passed.
         bool safe_to_return{false};
     };
+    CpaGuardCheck checkCpaReturn(std::uint64_t now_us,
+        const ManeuverActivationStatus &active, const ManeuverActivationSample &sample,
+        NominalIntentSet &nominal, bool new_request);
     bool buildNominalIntentSet(
         std::uint64_t now_us,
         NominalIntentSet & nominal);
@@ -819,6 +846,7 @@ private:
         std::uint64_t now_us, std::uint64_t activation_us) const noexcept;
     void applyFormationActivationGate(
         std::uint64_t now_us,
+        bool nominal_safe,
         ManeuverActivationSample & sample,
         ManeuverSelectionDecision & decision);
     void updateActivationState(
@@ -846,6 +874,12 @@ private:
     CertifiedComponentManeuverEvaluator m_certified_component_evaluator;
     HeuristicCandidateSelector m_candidate_selector;
     ManeuverActivationController m_activation_controller;
+    ReturnBarrier m_return_barrier;
+    DependencyReturn m_dependency_return;
+    CpaGuardReturn m_cpa_return;
+    using CpaRecords = common::StoppedRecordBuffer<CpaGuardCheck, 32768>;
+    std::unique_ptr<CpaRecords> m_cpa_records;
+    std::uint64_t m_nominal_published_us{0};
     std::uint64_t m_local_activation_request_timestamp_us{0};
     SafeControlSetV4 m_v4_safe_control;
     BackupControlInterpolatorV4 m_mode_b_interpolator;

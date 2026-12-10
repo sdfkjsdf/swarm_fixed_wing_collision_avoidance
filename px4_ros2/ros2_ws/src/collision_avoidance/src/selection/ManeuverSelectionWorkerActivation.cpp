@@ -299,16 +299,16 @@ bool ManeuverSelectionWorker::buildActivationSample(
             trace.source_timestamp_us = ownship_intent->source_timestamp_us;
             trace.peer_source_timestamp_us = remote_intent->source_timestamp_us;
             trace.active = monitor_actual_execution;
-            trace.pmr_m = pair.pmr_m;
+            trace.pmr_m = pair.ad_range_m;
             trace.masd_m = pair.masd_m;
             trace.u95_m = pair.uncertainty_margin_95_m;
             trace.ad_m = pair.ad_m;
-            trace.pmr_horizon_s = pair.pmr_time_offset_s;
+            trace.pmr_horizon_s = pair.ad_time_offset_s;
             recordBudgetTrace(trace);
         }
         if (pair.ad_m < minimum_ad) {
             minimum_ad = pair.ad_m;
-            decision.pmr_m = pair.pmr_m;
+            decision.pmr_m = pair.ad_range_m;
             decision.masd_m = pair.masd_m;
             decision.communication_delay_margin_m =
                 pair.communication_delay_margin_m;
@@ -350,6 +350,46 @@ bool ManeuverSelectionWorker::buildActivationSample(
         || !std::isfinite(minimum_ad)) {
         return false;
     }
+    if (monitor_actual_execution && m_params.dependency_return_enabled) {
+        // Keep the non-owning latch view inside this scope. AA was evaluated
+        // above; evaluate the three transitions on the same time axis.
+        auto &proof = nominal.evidence;
+        if (!buildNominalIntentSet(now_us, nominal)) {
+            proof.faults |= DependencyReturn::InvalidNominal;
+        } else {
+            const auto safe = [&](const auto &a, const auto &b) {
+                CombinationEvaluation pair;
+                if (!m_pair_evaluator.evaluatePair(now_us, a, b, pair)
+                    || !std::isfinite(pair.ad_m)) {
+                    proof.faults |= DependencyReturn::InvalidPair;
+                    return false;
+                }
+                return pair.feasible && pair.ad_m >= m_params.release_margin_m;
+            };
+            const auto &own_nominal = nominal.candidates[ownship_index][0];
+            for (int j=0; j<m_params.total_agent_count; ++j) {
+                if (j==m_params.vehicle_id) continue;
+                const auto &peer_nominal = nominal.candidates[j][0];
+                const auto *peer_active = nominal.active_peer_intents[j];
+                const bool nn = safe(own_nominal, peer_nominal);
+                const bool na = peer_active ? safe(own_nominal, *peer_active) : nn;
+                const bool an = peer_active && safe(*ownship_intent, peer_nominal);
+                DependencyReturn::pair(proof, j, nn, na, an);
+            }
+        }
+    }
+    if (monitor_actual_execution && m_params.joint_return_enabled) {
+        // Current ownship latch against each peer returning first. The
+        // temporary ownship intent is valid only within this function.
+        nominal.reverse_safe = buildNominalIntentSet(now_us, nominal);
+        for (int j=0; nominal.reverse_safe && j<m_params.total_agent_count; ++j) {
+            if (!nominal.active_peer_intents[j]) continue;
+            CombinationEvaluation mixed;
+            nominal.reverse_safe = m_pair_evaluator.evaluatePair(
+                now_us, *ownship_intent, nominal.candidates[j][0], mixed)
+                && mixed.feasible && mixed.ad_m >= m_params.release_margin_m;
+        }
+    }
     sample.minimum_ad_m = minimum_ad;
     sample.valid = true;
     decision.ad_m = minimum_ad;
@@ -357,6 +397,95 @@ bool ManeuverSelectionWorker::buildActivationSample(
         ? reciprocal_cost_sum
         : std::numeric_limits<double>::quiet_NaN();
     return true;
+}
+
+// The CPA test answers whether the present flight vectors clear the entry
+// budgets. The handoff test evaluates this aircraft's nominal command against
+// each peer staying on its reported command OR returning at the same time.
+// Neither test asks a peer to authorize release.
+CpaGuardCheck ManeuverSelectionWorker::checkCpaReturn(
+    std::uint64_t now_us, const ManeuverActivationStatus &active,
+    const ManeuverActivationSample &sample, NominalIntentSet &nominal,
+    bool new_request)
+{
+    CpaGuardCheck check{};
+    check.stamp=now_us;
+    check.episode=active.activation_timestamp_us;
+    check.revision=active.latched_candidate_input_revision;
+    check.current_safe=sample.valid && std::isfinite(sample.minimum_ad_m)
+        && sample.minimum_ad_m>=0. && !new_request;
+    using Input=CpaGuardCheck::Input;
+    if (!sample.valid) return check;
+    if (!nominal.valid) { check.input=Input::Nominal; return check; }
+    if (!check.revision) { check.input=Input::Revision; return check; }
+
+    const auto self=static_cast<std::size_t>(m_params.vehicle_id);
+    const auto &own=nominal.candidates[self][0];
+    const auto limit=2*m_params.trajectory_refresh_period_us;
+    const auto recent=[&](std::uint64_t stamp) {
+        return CpaGuardReturn::fresh(now_us,stamp,limit);
+    };
+    if (!recent(m_latest_nominal.timestamp_us)) { check.input=Input::OwnSetpoint; return check; }
+    // States at t=0 are already aligned to now_us using the last execution
+    // input. Do not use the velocity of a previously forecast turn at CPA.
+    using State=estimation::PredictState;
+    const auto velocity=[](const State &s) {
+        const double horizontal=std::sqrt(double(s.V)*s.V-double(s.h_dot)*s.h_dot);
+        return CpaGuardReturn::Vector{horizontal*std::cos(double(s.psi)),
+            horizontal*std::sin(double(s.psi)),-double(s.h_dot)};
+    };
+    const auto &a=own.cone.front().mean;
+    const auto va=velocity(a);
+    const auto consider=[&](const estimation::ReceivedTrajectoryIntent &other) {
+        CombinationEvaluation pair;
+        if (!m_pair_evaluator.evaluatePair(now_us,own,other,pair)
+            || !std::isfinite(pair.ad_m)) return false;
+        check.transition_ad=std::min(check.transition_ad,pair.ad_m);
+        return true;
+    };
+    for (int j=0;j<m_params.total_agent_count;++j) {
+        if (j==m_params.vehicle_id) continue;
+        const auto &cache=m_remote_decision_caches[j];
+        const auto &peer=cache.decision;
+        const auto *executing=nominal.active_peer_intents[j];
+        // The peer mode and nominal command share a decision packet. Its
+        // command timestamp bounds their age without requiring the peer's
+        // independent, fleet-wide nominal diagnostic to have succeeded.
+        check.input=Input::PeerMode;
+        if (!cache.valid || !peer.coordination_qualified
+            || peer.activation_requested!=peer.command_execution_requested
+            || peer.activation_requested!=(executing!=nullptr)
+            || peer.activation_timestamp_us>now_us
+            || peer.local_activation_request_timestamp_us>now_us) return check;
+        check.input=Input::PeerSetpoint;
+        if (!peer.nominal_setpoint_available || !recent(peer.nominal_setpoint_timestamp_us))
+            return check;
+        check.input=Input::PeerState;
+        if (!recent(nominal.state_stamps[j])) return check;
+        check.input=Input::PeerTrajectory;
+        if (executing && !recent(executing->source_timestamp_us)) return check;
+        check.input=Input::Geometry;
+        const auto &other=nominal.candidates[j][0];
+        const auto &b=other.cone.front().mean;
+        const auto vb=velocity(b);
+        const double gap=m_cpa_return.margin(check.episode,j,
+            {double(b.p_n)-a.p_n,double(b.p_e)-a.p_e,double(a.h)-b.h},
+            {vb[0]-va[0],vb[1]-va[1],vb[2]-va[2]});
+        if (!std::isfinite(gap)) return check;
+        check.cpa_margin=std::min(check.cpa_margin,gap);
+        check.input=Input::Transition;
+        if (!consider(other) || (executing && !consider(*executing))) return check;
+    }
+    check.input=Input::Complete;
+    check.fresh=true;
+    // Prevent an immediate return into a negative selected-tuple AD. This
+    // guard does not replace the nominal-transition check above.
+    ManeuverActivationSample after;
+    ManeuverSelectionDecision scratch;
+    if (buildActivationSample(now_us,after,scratch,nominal,true))
+        check.selected_ad=after.minimum_ad_m;
+    CpaGuardReturn::decide(check,m_params.release_margin_m);
+    return check;
 }
 
 bool ManeuverSelectionWorker::buildNominalIntentSet(
@@ -478,6 +607,7 @@ bool ManeuverSelectionWorker::buildNominalIntentSet(
                 candidate_sets[aircraft_index][0])) {
             return false;
         }
+        nominal.state_stamps[aircraft_index] = anchor->source_timestamp_us;
         candidate_counts[aircraft_index] = 1;
     }
 
@@ -511,6 +641,7 @@ ManeuverSelectionWorker::evaluateReturnSafety(
     // A return already blocked by the joint nominal rollout needs no mixed
     // comparisons. Keep its nominal result available for peer confirmation.
     if (!result.all_nominal.valid || !result.all_nominal.all_pairs_feasible
+        || result.all_nominal.minimum_ad_m < m_params.release_margin_m
         || !check_ownship_transition) {
         return result;
     }
@@ -523,7 +654,8 @@ ManeuverSelectionWorker::evaluateReturnSafety(
         CombinationEvaluation transition_pair;
         if (!m_pair_evaluator.evaluatePair(
                 now_us, nominal.candidates[ownship_index][0],
-                *peer_intent, transition_pair) || !transition_pair.feasible) {
+                *peer_intent, transition_pair) || !transition_pair.feasible
+            || transition_pair.ad_m < m_params.release_margin_m) {
             return result;
         }
     }
@@ -557,6 +689,7 @@ bool ManeuverSelectionWorker::allPeersConfirmPostRelease(
 
 void ManeuverSelectionWorker::applyFormationActivationGate(
     const std::uint64_t now_us,
+    const bool nominal_safe,
     ManeuverActivationSample & sample,
     ManeuverSelectionDecision & decision)
 {
@@ -570,7 +703,7 @@ void ManeuverSelectionWorker::applyFormationActivationGate(
     }
 
     const double horizontal_speed_mps = std::sqrt(std::max(
-        0.0,
+        0.0F,
         m_latest_state.V * m_latest_state.V
             - m_latest_state.h_dot * m_latest_state.h_dot));
     formation::FormationKinematicState ownship;
@@ -610,6 +743,10 @@ void ManeuverSelectionWorker::applyFormationActivationGate(
         input.evaluation_timestamp_s = ownship.timestamp_s;
         input.ownship = ownship;
         input.threat = threat;
+        if (m_params.formation_clearance_table) {
+            input.lookup_reserve_m = sample.activation_criteria_m[remote_index];
+            input.pair_target_m = m_params.formation_target_separation_m;
+        }
         const auto result = m_formation_discriminator->update(input);
         results.push_back(result);
 
@@ -628,7 +765,8 @@ void ManeuverSelectionWorker::applyFormationActivationGate(
         }
         const double current_separation_m = std::sqrt(
             current_separation_squared_m2);
-        if (result.formation_inhibit && result.timestamp_valid
+        if ((!m_params.formation_clearance_table || nominal_safe)
+            && result.formation_inhibit && result.timestamp_valid
             && result.geometry_valid
             && formationSpacingCompatible(
                 m_params.formation_target_separation_m,
@@ -645,6 +783,10 @@ void ManeuverSelectionWorker::applyFormationActivationGate(
         return;
     }
 
+    // A table classification alone cannot overrule an unsafe or missing rollout.
+    if (m_params.formation_clearance_table && !nominal_safe) {
+        return;
+    }
     if (m_params.formation_aggregation_policy
             == formation::FormationAggregationPolicy::
                 PerThreatExemptionOnly) {
@@ -685,6 +827,10 @@ void ManeuverSelectionWorker::updateActivationState(
         // semantics separate allows the coordinated V4 tuple to be refreshed
         // instead of being frozen for the AMAC active duration.
         m_activation_controller.reset();
+        m_return_barrier.reset();
+        m_dependency_return.reset();
+        m_cpa_return = {};
+        m_latest_selection_decision.cpa_clear = false;
         m_local_activation_request_timestamp_us = 0;
         m_latest_selection_decision.activation_requested = false;
         m_latest_selection_decision.activation_just_started = false;
@@ -711,6 +857,10 @@ void ManeuverSelectionWorker::updateActivationState(
 
     if (v4CutoverMode() && !m_selected_v4_cutover) {
         m_activation_controller.reset();
+        m_return_barrier.reset();
+        m_dependency_return.reset();
+        m_cpa_return = {};
+        m_latest_selection_decision.cpa_clear = false;
         m_local_activation_request_timestamp_us = 0;
         m_latest_selection_decision.activation_requested = false;
         m_latest_selection_decision.activation_just_started = false;
@@ -728,6 +878,10 @@ void ManeuverSelectionWorker::updateActivationState(
 
     if (!m_activation_enabled.load(std::memory_order_acquire)) {
         m_activation_controller.reset();
+        m_return_barrier.reset();
+        m_dependency_return.reset();
+        m_cpa_return = {};
+        m_latest_selection_decision.cpa_clear = false;
         m_local_activation_request_timestamp_us = 0;
         m_latest_selection_decision.activation_requested = false;
         m_latest_selection_decision.activation_just_started = false;
@@ -775,7 +929,8 @@ void ManeuverSelectionWorker::updateActivationState(
             <= m_params.maximum_belief_delay_us;
     decision.post_release_evaluated = retained_post_release_evaluation;
     decision.post_release_safe = retained_post_release_evaluation
-        && m_last_post_release_evaluation.all_pairs_feasible;
+        && m_last_post_release_evaluation.all_pairs_feasible
+        && m_last_post_release_evaluation.minimum_ad_m >= m_params.release_margin_m;
     decision.post_release_minimum_ad_m = retained_post_release_evaluation
         ? m_last_post_release_evaluation.minimum_ad_m
         : std::numeric_limits<double>::quiet_NaN();
@@ -788,15 +943,22 @@ void ManeuverSelectionWorker::updateActivationState(
     ManeuverActivationSample sample;
     const bool sample_valid = buildActivationSample(now_us, sample, decision, nominal);
     sample.valid = sample_valid;
-    applyFormationActivationGate(now_us, sample, decision);
+    const ManeuverActivationStatus activation_before_rollup =
+        m_activation_controller.status();
+    const ReturnSafetyEvaluation return_safety = evaluateReturnSafety(
+        now_us, sample.valid && activation_before_rollup.active
+            && !m_params.dependency_return_enabled && !m_params.cpa_guard_return_enabled, nominal);
+    const auto & post_release_evaluation = return_safety.all_nominal;
+    const bool nominal_safe = post_release_evaluation.valid
+        && post_release_evaluation.all_pairs_feasible
+        && post_release_evaluation.minimum_ad_m >= m_params.release_margin_m;
+    applyFormationActivationGate(now_us, nominal_safe, sample, decision);
     const std::size_t activation_ownship_index = static_cast<std::size_t>(
         m_params.vehicle_id);
     const bool local_activation_trigger = sample.valid
         && sample.allow_new_activation && std::isfinite(sample.minimum_ad_m)
         && sample.minimum_ad_m < 0.0 && sample.unsafe_threat_mask != 0U;
 
-    const ManeuverActivationStatus activation_before_rollup =
-        m_activation_controller.status();
     if (!activation_before_rollup.active && m_selected_component_graph) {
         const std::size_t ownship_index = activation_ownship_index;
         const std::uint32_t ownship_bit = std::uint32_t{1} << ownship_index;
@@ -815,23 +977,119 @@ void ManeuverSelectionWorker::updateActivationState(
             }
         }
     }
-    const ReturnSafetyEvaluation return_safety = evaluateReturnSafety(
-        now_us, sample.valid && activation_before_rollup.active, nominal);
-    const auto & post_release_evaluation = return_safety.all_nominal;
     if (post_release_evaluation.valid) {
         m_last_post_release_evaluation = post_release_evaluation;
         m_last_post_release_evaluation_timestamp_us = now_us;
         m_has_last_post_release_evaluation = true;
         decision.post_release_evaluated = true;
-        decision.post_release_safe =
-            post_release_evaluation.all_pairs_feasible;
+        decision.post_release_safe = nominal_safe;
         decision.post_release_minimum_ad_m =
             post_release_evaluation.minimum_ad_m;
         decision.post_release_evaluation_timestamp_us = now_us;
     }
     const ManeuverActivationStatus previous_status =
         m_activation_controller.status();
-    if (previous_status.active) {
+    CpaGuardCheck cpa{};
+    decision.cpa_clear=false;
+    if (m_params.cpa_guard_return_enabled) {
+        sample.cpa_guard=true;
+        // Publish only a live diagnostic. This policy never votes to release
+        // a group, and it does not wait for a global all-nominal safe vote.
+        decision.post_release_evaluated=post_release_evaluation.valid;
+        decision.post_release_evaluation_timestamp_us=post_release_evaluation.valid ? now_us : 0;
+        decision.post_release_safe=false;
+        if (previous_status.active) {
+            const bool new_request=selectedComponentActivationRequested(
+                selectedComponentMemberMask(activation_ownship_index));
+            cpa=checkCpaReturn(now_us,previous_status,sample,nominal,new_request);
+            decision.cpa_clear=cpa.cpa_clear;
+            sample.allow_deactivation=cpa.permitted;
+        }
+        m_safe_rejoin_active=previous_status.active && !sample.allow_deactivation;
+    } else if (m_params.dependency_return_enabled) {
+        auto &r = output.dependency_report;
+        r = nominal.evidence;
+        r.stamp_us = now_us;
+        r.active = previous_status.active;
+        r.activation_us = previous_status.activation_timestamp_us;
+        r.request_us = m_local_activation_request_timestamp_us;
+        r.revision = r.active ? previous_status.latched_candidate_input_revision : 0;
+        if (!sample.valid) r.faults |= DependencyReturn::InvalidExecution;
+        if (!post_release_evaluation.valid) r.faults |= DependencyReturn::InvalidNominal;
+        if (local_activation_trigger || sample.coordinated_activation_requested
+            || (sample.valid && sample.minimum_ad_m < 0.0)) r.faults |= DependencyReturn::Risk;
+        if (r.active && !r.faults) {
+            ManeuverActivationSample after;
+            ManeuverSelectionDecision scratch;
+            if (!buildActivationSample(now_us, after, scratch, nominal, true)
+                || !std::isfinite(after.minimum_ad_m)
+                || after.minimum_ad_m < m_params.release_margin_m)
+                r.faults |= DependencyReturn::AfterRelease;
+        }
+        std::array<DependencyPeer,5> views{};
+        for (int j=0; j<m_params.total_agent_count; ++j) {
+            if (j==m_params.vehicle_id) continue;
+            const auto &cache = m_remote_decision_caches[j];
+            const auto &peer = cache.decision;
+            const auto *active = nominal.active_peer_intents[j];
+            views[j] = {cache.valid && peer.coordination_qualified
+                    && (peer.activation_requested == (active != nullptr))
+                    && peer.activation_requested == peer.command_execution_requested,
+                peer.activation_requested, peer.activation_timestamp_us,
+                peer.local_activation_request_timestamp_us,
+                active ? active->candidate_input_revision : 0};
+        }
+        m_dependency_return.update(r, m_params.vehicle_id, m_params.total_agent_count,
+            m_params.trajectory_refresh_period_us, m_params.release_dwell_us,
+            m_nominal_published_us, views);
+        // Keep the legacy all-aircraft vote negative: pair-specific permission
+        // is not a vote to release an entire fleet running a different policy.
+        decision.post_release_evaluated = sample.valid && post_release_evaluation.valid;
+        decision.post_release_evaluation_timestamp_us = decision.post_release_evaluated ? now_us : 0;
+        decision.post_release_safe = false;
+        decision.post_release_peer_confirmed = r.released;
+        sample.allow_deactivation = r.released;
+        m_safe_rejoin_active = previous_status.active && !r.released;
+    } else if (m_params.joint_return_enabled) {
+        const bool active = previous_status.active;
+        const bool risk = local_activation_trigger || sample.coordinated_activation_requested
+            || (sample.valid && sample.minimum_ad_m < 0.0);
+        bool ready = sample.valid && !risk && nominal_safe;
+        if (active && ready) {
+            ManeuverActivationSample after;
+            ManeuverSelectionDecision scratch;
+            ready = return_safety.safe_to_return && nominal.reverse_safe
+                && buildActivationSample(now_us, after, scratch, nominal, true)
+                && after.minimum_ad_m >= m_params.release_margin_m;
+        }
+        std::array<ReturnView, 5> views{};
+        for (int j=0; j<m_params.total_agent_count; ++j) {
+            const auto &cache = m_remote_decision_caches[j];
+            const auto &peer = cache.decision;
+            const auto stamp = peer.post_release_evaluation_timestamp_us;
+            views[j] = {cache.valid && peer.coordination_qualified,
+                peer.activation_requested,
+                peer.post_release_evaluated && peer.post_release_safe
+                    && stamp > previous_status.activation_timestamp_us && stamp <= now_us
+                    && now_us-stamp <= m_params.maximum_belief_delay_us,
+                peer.activation_timestamp_us, peer.local_activation_request_timestamp_us,
+                !peer.post_release_evaluated || !peer.post_release_safe};
+        }
+        const auto result = m_return_barrier.update(now_us, m_params.vehicle_id,
+            m_params.total_agent_count, m_params.trajectory_refresh_period_us,
+            m_params.candidate_refresh_period_us, m_params.release_dwell_us,
+            previous_status.activation_timestamp_us, m_local_activation_request_timestamp_us,
+            previous_status.latched_candidate_input_revision, active, ready, risk, views);
+        output.return_report = result.report;
+        // Never reuse a retained positive result from a previous frame.
+        decision.post_release_evaluated = sample.valid && post_release_evaluation.valid;
+        decision.post_release_evaluation_timestamp_us =
+            decision.post_release_evaluated ? now_us : 0;
+        decision.post_release_safe = decision.post_release_evaluated && result.report.safe;
+        decision.post_release_peer_confirmed = result.release;
+        sample.allow_deactivation = result.release;
+        m_safe_rejoin_active = active && !ready;
+    } else if (previous_status.active) {
         decision.post_release_peer_confirmed =
             sample.valid && return_safety.safe_to_return
             && allPeersConfirmPostRelease(now_us, previous_status.activation_timestamp_us);
@@ -840,12 +1098,12 @@ void ManeuverSelectionWorker::updateActivationState(
             // termination equation: do not release into an already-triggered
             // selected-best state. Keep the AD < 0 activation rule unchanged.
             // Reuse reconstructed candidate cones; no candidate search, new
-            // trajectory generation, wire fields, cooldown or positive margin.
+            // trajectory generation or cooldown. Require release headroom here too.
             ManeuverActivationSample after_release;
             ManeuverSelectionDecision after_release_decision;
             sample.allow_deactivation = buildActivationSample(
                 now_us, after_release, after_release_decision, nominal, true)
-                && after_release.minimum_ad_m >= 0.0;
+                && after_release.minimum_ad_m >= m_params.release_margin_m;
         }
         m_safe_rejoin_active = !sample.allow_deactivation;
     } else {
@@ -854,6 +1112,14 @@ void ManeuverSelectionWorker::updateActivationState(
     }
     const ManeuverActivationStatus status =
         m_activation_controller.update(sample);
+    if (m_params.cpa_guard_return_enabled) {
+        if (status.just_activated)
+            m_cpa_return.capture(status.activation_timestamp_us,sample.activation_criteria_m);
+        if (previous_status.active && m_cpa_records) {
+            cpa.released=status.just_deactivated;
+            m_cpa_records->append(cpa);
+        }
+    }
     if (status.just_activated) {
         m_local_activation_request_timestamp_us = 0;
     }
@@ -863,6 +1129,36 @@ void ManeuverSelectionWorker::updateActivationState(
         // encounters a local unsafe pair. Never relay a peer's request as a
         // fresh one, nor refresh this token on heartbeats or maneuver changes.
         m_local_activation_request_timestamp_us = now_us;
+    }
+    if (m_params.dependency_return_enabled) {
+        auto &r = output.dependency_report;
+        r.activation_us = status.activation_timestamp_us;
+        r.request_us = m_local_activation_request_timestamp_us;
+        r.active = status.active;
+        r.released = status.just_deactivated;
+        if (status.active) {
+            r.revision = status.latched_candidate_input_revision;
+            r.nominal_published_us = 0;
+        }
+        if (status.just_activated || (local_activation_trigger && status.active)) {
+            r.faults |= DependencyReturn::Risk;
+            r.allow_peer_first = 0;
+            r.ready = false;
+        }
+    }
+    if (m_params.joint_return_enabled) {
+        auto &report = output.return_report;
+        report.activation_us = status.activation_timestamp_us;
+        report.request_us = m_local_activation_request_timestamp_us;
+        report.active = status.active;
+        // The request token is held across heartbeats. Only a new token
+        // or a live risk denotes a veto, not the mere existence of history.
+        if (status.just_activated || (local_activation_trigger && status.active)) {
+            report.safe = decision.post_release_safe = false;
+            report.ready_us = report.target_us = 0;
+            report.participants.fill(0);
+            report.completed = false;
+        }
     }
     if (m_selected_component_graph && (status.active || status.just_deactivated)) {
         const auto component_mask =
@@ -879,7 +1175,8 @@ void ManeuverSelectionWorker::updateActivationState(
                     peer.local_activation_request_consumed_through_us,
                     peer.decision.local_activation_request_timestamp_us);
             }
-            if (status.just_deactivated) {
+            if (status.just_deactivated && !m_params.dependency_return_enabled
+                && !m_params.cpa_guard_return_enabled) {
                 // Release already requires fresh safe post-release reports
                 // from all peers. Retire earlier starts in each sender's own
                 // clock domain so late heartbeats cannot undo that release.
