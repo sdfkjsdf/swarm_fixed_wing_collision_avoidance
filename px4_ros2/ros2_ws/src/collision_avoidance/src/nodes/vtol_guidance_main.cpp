@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <limits>
 #include <iostream>
+#include <cstdlib>
+#include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -44,9 +46,11 @@ int main(int argc, char * argv[])
     node->declare_parameter<bool>("amac_dependency_return_enabled", false);
     node->declare_parameter<bool>("amac_cpa_guard_return_enabled", false);
     node->declare_parameter<std::string>("amac_recovery_mode", "disabled");
+    node->declare_parameter<bool>("amac_recovery_report_gap_hold", false);
     node->declare_parameter<bool>("amac_dcpa_use_compensated_belief", false);
     node->declare_parameter<bool>("amac_dcpa_use_odometry", false);
     node->declare_parameter<bool>("amac_sitl_lockstep", false);
+    node->declare_parameter<std::string>("amac_evaluation_clock", "scheduled");
     node->declare_parameter<double>("amac_active_switch_cost_margin", 0.0);
     node->declare_parameter<double>(
         "amac_active_switch_minimum_ad_margin_m", 0.0);
@@ -137,6 +141,35 @@ int main(int argc, char * argv[])
     std::shared_ptr<
         collision_avoidance::communication::DistributedManeuverSelectionRuntime>
         maneuver_selection_runtime;
+    rclcpp::TimerBase::SharedPtr clock_timer;
+    using Clock = collision_avoidance::selection::EvaluationClock;
+    const bool lockstep = node->get_parameter("amac_sitl_lockstep").as_bool();
+    const auto mode = node->get_parameter("amac_evaluation_clock").as_string();
+    if (mode != "scheduled" && mode != "synchronized" && mode != "observe")
+        throw std::invalid_argument("Unknown evaluation clock mode");
+    const char * source = std::getenv("AMAC_CLOCK_SOURCE");
+    const std::string path = source && *source ? source : "local";
+    const bool local = path == "local";
+    auto clock = std::make_shared<Clock>(local, lockstep);
+    if (!local && !lockstep) {
+        if (path.front() != '/') throw std::invalid_argument("Expected an absolute clock mapping path");
+        const auto refresh = [clock, path, node_ptr = node.get()] {
+            Clock::Mapping mapping;
+            std::ifstream file(path);
+            if (!(file >> mapping.local_wall_us >> mapping.local_steady_us
+                  >> mapping.local_minus_agent_us >> mapping.uncertainty_us)) {
+                RCLCPP_WARN_THROTTLE(node_ptr->get_logger(), *node_ptr->get_clock(), 1000,
+                    "No hybrid clock mapping available");
+                return;
+            }
+            clock->publish(mapping);
+        };
+        refresh();
+        clock_timer = node->create_wall_timer(std::chrono::milliseconds(200), refresh);
+    }
+    formation->setEvaluationClock(clock);
+    RCLCPP_INFO(node->get_logger(), "AMAC evaluation clock=%s source=%s (shared with Formation)",
+        lockstep ? "lockstep" : "synchronized", lockstep ? "Gazebo" : path.c_str());
     if (node->get_parameter("maneuver_selection_enabled").as_bool()) {
         const auto seconds_to_microseconds = [](double seconds) {
             const double maximum_seconds = static_cast<double>(
@@ -232,16 +265,19 @@ int main(int argc, char * argv[])
             "maneuver_selection_exhaustive_test_mode").as_bool();
         params.interaction_graph_params.enabled = node->get_parameter(
             "amac_interaction_graph_enabled").as_bool();
+        params.recovery_report_gap_hold =
+            node->get_parameter("amac_recovery_report_gap_hold").as_bool();
         const auto recovery = node->get_parameter("amac_recovery_mode").as_string();
         using collision_avoidance::selection::RecoveryMode;
         if (recovery == "roll_damping") params.recovery_mode = RecoveryMode::RollDamping;
         else if (recovery == "nearest_alignment") params.recovery_mode = RecoveryMode::NearestAlignment;
         else if (recovery == "nominal_step") params.recovery_mode = RecoveryMode::NominalStep;
+        else if (recovery == "reachable_bank_five") params.recovery_mode = RecoveryMode::ReachableBankFive;
+        else if (recovery == "full_input_five") params.recovery_mode = RecoveryMode::FullInputFive;
         else if (recovery != "disabled") throw std::invalid_argument("Invalid amac_recovery_mode");
         params.dcpa_use_odometry = node->get_parameter("amac_dcpa_use_odometry").as_bool();
-        params.sitl_lockstep = node->get_parameter("amac_sitl_lockstep").as_bool();
-        formation->setSitlLockstep(params.sitl_lockstep);
-        if (params.sitl_lockstep) RCLCPP_INFO(node->get_logger(), "AMAC clock=Gazebo lockstep");
+        params.sitl_lockstep = lockstep;
+        params.evaluation_clock = [clock] { return clock->sample(); };
         RCLCPP_INFO(node->get_logger(), "AMAC DCPA odometry=%d", params.dcpa_use_odometry);
         params.dcpa_use_compensated_belief =
             node->get_parameter("amac_dcpa_use_compensated_belief").as_bool();
@@ -502,6 +538,12 @@ int main(int argc, char * argv[])
         std::weak_ptr<
             collision_avoidance::communication::DistributedManeuverSelectionRuntime>
             weak_runtime = maneuver_selection_runtime;
+        if (params.interaction_graph_params.enabled && params.exhaustive_test_mode) {
+            formation->setPeerStateCallback([weak_runtime](const auto & sample) {
+                if (const auto runtime = weak_runtime.lock())
+                    static_cast<void>(runtime->pushPeerState(sample));
+            });
+        }
         if (params.dcpa_use_odometry) {
             formation->setDcpaOdometryCallback([weak_runtime](const auto & sample) {
                 if (const auto runtime = weak_runtime.lock()) {

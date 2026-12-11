@@ -97,6 +97,20 @@ bool RemoteTrajectoryWorker::reconstruct(const Request & request)
     auto & staging = m_storage->staging[static_cast<std::size_t>(request.vehicle_id)];
     auto & set = staging.set;
     const auto count = packet.candidate_set_size;
+    // A live refresh is independent of any partially reconstructed library.
+    // Separate DDS writers may deliver these two streams in either order.
+    if (count == 1 && m_legacy_count == kExhaustiveCandidatesPerAircraft
+        && packet.candidate_set_kind == estimation::CandidateSetKind::LegacyRoll) {
+        auto & live = m_storage->pending;
+        if (!m_receiver.receive(packet, live.candidates[0])) return false;
+        live.vehicle_id = request.vehicle_id;
+        live.source_timestamp_us = packet.source_timestamp_us;
+        live.selection_epoch = packet.selection_epoch;
+        live.candidate_set_kind = packet.candidate_set_kind;
+        live.expected_count = live.count = 1;
+        m_has_pending = true;
+        return true;
+    }
     if (count == 0 || count > kExhaustiveCandidatesPerAircraft
         || !((packet.candidate_set_kind == estimation::CandidateSetKind::LegacyRoll
                 && count == m_legacy_count)

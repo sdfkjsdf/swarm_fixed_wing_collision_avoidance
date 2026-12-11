@@ -252,9 +252,9 @@ bool ManeuverSelectionWorker::buildCurrentIntentSet(
         && now_us <= freeze_cutoff_timestamp_us) {
         const std::size_t ownship_index = static_cast<std::size_t>(
             m_params.vehicle_id);
-        if (!m_epoch_certification_candidate_ready[ownship_index]
-            || now_us > (*m_epoch_certification_candidate_sets)
-                [ownship_index][0].source_timestamp_us) {
+        // Only the first full set is sent. Later 20 Hz local refreshes must
+        // not change the library being compared by the other four workers.
+        if (!m_epoch_certification_candidate_ready[ownship_index]) {
             (*m_epoch_certification_candidate_sets)[ownship_index] =
                 received_candidates;
             m_epoch_certification_candidate_counts[ownship_index] =
@@ -288,7 +288,7 @@ void ManeuverSelectionWorker::submitSelectionEvaluation(
     request.counts.fill(0);
     request.nominal_timestamp_us = m_has_latest_nominal ? m_latest_nominal.timestamp_us : 0;
     request.nominal_available = m_has_latest_nominal && nominalPredictInput(
-        m_latest_nominal, now_us, m_params.v4_maximum_nominal_age_us, request.nominal_input);
+        m_latest_nominal, now_us, ownNominalAgeLimit(), request.nominal_input);
     auto & candidate_sets = request.candidates;
     auto & candidate_counts = request.counts;
     const auto required_set_kind = m_ownship_candidate_set_kind;

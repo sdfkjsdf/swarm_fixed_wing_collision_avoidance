@@ -37,20 +37,21 @@ void PeerTrack::observeOdometry(std::uint64_t time, const PoseVel & motion, std:
 {
     if (!time || time <= latest_.time || !motion.pos.allFinite() || !motion.vel.allFinite()) return;
     if (latest_.time && (reset != reset_ || time - latest_.time >= lifetime_us)) {
-        previous_ = latest_ = velocity_reference_ = {};
+        history_ = {};
+        head_ = 0;
+        latest_ = velocity_reference_ = {};
         reset_time_ = time;
         if (intent_time_ < time) has_command_ = has_path_ = false;
     }
     reset_ = reset;
-    previous_ = latest_;
+    const auto previous = latest_;
     latest_ = {time, motion};
     if (!velocity_reference_.time) {
         velocity_reference_ = latest_;
-        return;
     }
     const auto span = time - velocity_reference_.time;
-    if (span <= 2 * derivative_span_us && previous_.has_acceleration) {
-        latest_.acceleration = previous_.acceleration;
+    if (span <= 2 * derivative_span_us && previous.has_acceleration) {
+        latest_.acceleration = previous.acceleration;
         latest_.has_acceleration = true;
     }
     if (span >= derivative_span_us) {
@@ -61,6 +62,8 @@ void PeerTrack::observeOdometry(std::uint64_t time, const PoseVel & motion, std:
         }
         velocity_reference_ = latest_;
     }
+    history_[head_] = latest_;
+    head_ = (head_ + 1) % history_.size();
 }
 
 void PeerTrack::observeIntent(const estimation::TrajectoryIntentPacket & p)
@@ -69,6 +72,7 @@ void PeerTrack::observeIntent(const estimation::TrajectoryIntentPacket & p)
         || p.source_timestamp_us < reset_time_) return;
     if (p.source_timestamp_us != intent_time_) {
         intent_time_ = p.source_timestamp_us;
+        intent_epoch_ = p.selection_epoch;
         const auto & s = p.initial_state;
         const auto & u = p.source_execution_input;
         source_ = {s[0],s[1],s[2],s[3],s[4],s[5],s[6],p.initial_roll_setpoint_rad};
@@ -120,11 +124,16 @@ PeerTrack::Model PeerTrack::propagateObservation(const Observation & obs, double
 }
 
 PeerTrack::Model PeerTrack::at(std::uint64_t time, const estimation::TrajectoryPredict & predictor,
-                               PoseVel & motion)
+                               PoseVel & motion, AlignedPeerState * aligned, std::uint64_t * source_us)
 {
-    const auto & obs = latest_.time <= time ? latest_ : previous_;
+    if (aligned) *aligned = {};
+    const Observation * observation = &latest_;
+    for (std::size_t offset = 1; observation->time > time && offset <= history_.size(); ++offset)
+        observation = &history_[(head_ + history_.size() - offset) % history_.size()];
+    const auto & obs = *observation;
     const bool have_obs = fresh(obs.time, time);
     const bool have_command = has_command_ && fresh(intent_time_, time);
+    if (source_us) *source_us = std::max(have_obs ? obs.time : 0, have_command ? intent_time_ : 0);
     if (!have_command) {
         if (!have_obs) return Model::Unavailable;
         return propagateObservation(obs, (time - obs.time) * seconds_per_us, motion);
@@ -162,8 +171,23 @@ PeerTrack::Model PeerTrack::at(std::uint64_t time, const estimation::TrajectoryP
         motion.pos += measured.pos - at_anchor.pos + dv * static_cast<float>(age - anchor);
         motion.vel += dv;
     }
-    if (motion.pos.allFinite() && motion.vel.allFinite())
+    if (motion.pos.allFinite() && motion.vel.allFinite()) {
+        if (aligned && time - intent_time_ <= 1'000'000 && motion.vel.head<2>().squaredNorm() > 0.F) {
+            // The spline carries position/velocity only. Recover its roll state
+            // under the held input, while retaining the measured origin/tangent.
+            if (has_path_ && age > 0.) state = predictor.stepRK4(source_, command_, age);
+            state.p_n = motion.pos.x();
+            state.p_e = motion.pos.y();
+            state.h = -motion.pos.z();
+            state.V = motion.vel.norm();
+            state.psi = std::atan2(motion.vel.y(), motion.vel.x());
+            state.h_dot = -motion.vel.z();
+            if (std::isfinite(state.V) && std::isfinite(state.phi) && std::isfinite(state.phi_setpoint))
+                *aligned = {-1, intent_time_, intent_epoch_, time, command_, state};
+        }
         return has_path_ ? Model::SharedTrajectory : Model::ExecutionInput;
+    }
+    if (source_us) *source_us = have_obs ? obs.time : 0;
     if (!have_obs) return Model::Unavailable;
     return propagateObservation(obs, (time - obs.time) * seconds_per_us, motion);
 }

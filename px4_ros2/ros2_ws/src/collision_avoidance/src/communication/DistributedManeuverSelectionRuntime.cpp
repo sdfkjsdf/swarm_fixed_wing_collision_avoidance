@@ -180,6 +180,10 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
                     collision_avoidance::msg::ManeuverCoordination::
                         ConstSharedPtr message) {
                     selection::ManeuverSelectionPeerDecision decision;
+                    if (m_measure_pipeline) {
+                        decision.callback_steady_ns = selection::StoppedStageTiming::now();
+                        decision.callback_wall_ns = selection::StoppedStageTiming::wallNow();
+                    }
                     decision.vehicle_id = message->vehicle_id;
                     decision.recovery_active = message->recovery_active;
                     decision.recovery_timestamp_us = message->recovery_timestamp_us;
@@ -297,6 +301,7 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
                 }));
     }
     m_measure_pipeline = worker_params.stopped_stage_timing_enabled;
+    if (m_measure_pipeline) m_decision_sends.reserve(selection::StoppedStageTiming::capacity);
     m_belief_subscription =
         m_node.create_subscription<px4_msgs::msg::EstimatorTrajectoryBelief>(
             belief_topic,
@@ -367,6 +372,14 @@ bool DistributedManeuverSelectionRuntime::enabled() const noexcept
 void DistributedManeuverSelectionRuntime::stopAndWriteStageTiming(std::ostream & out)
 {
     m_worker.stopAndWriteStageTiming(out);
+    if (m_measure_pipeline) {
+        for (const auto & r : m_decision_sends) {
+            out << "[stop-decision-send]," << m_vehicle_id << ',' << r.stamp_us << ','
+                << r.steady_ns << ',' << r.wall_ns << '\n';
+        }
+        out << "[stop-decision-send-end]," << m_vehicle_id << ',' << m_decision_sends.size()
+            << ',' << m_decision_send_drops << '\n';
+    }
     if (m_intent_publisher) m_intent_publisher->writeStoppedTiming(out, m_vehicle_id);
     std::size_t subscription_index = 0;
     for (int peer = 0; peer < m_total_agent_count; ++peer) {
@@ -492,7 +505,8 @@ void DistributedManeuverSelectionRuntime::drainWorkerOutput()
         const auto output = m_worker.tryPopOutput();
         if (!output) break;
         if (m_intent_publisher && output->intent_packet_count > 0
-            && !m_intent_publisher->publish(output->intent_packets, output->intent_packet_count)) {
+            && !m_intent_publisher->publishRefresh(output->intent_packets,
+                output->intent_packet_count, output->selected_refresh)) {
             RCLCPP_ERROR_THROTTLE(m_node.get_logger(), *m_node.get_clock(), 1000,
                 "[maneuver-selection] inconsistent trajectory batch; not published");
         }
@@ -706,15 +720,26 @@ void DistributedManeuverSelectionRuntime::drainWorkerOutput()
                     report.completed = vote.completed;
                     m_return_publisher->publish(report);
                 }
+                if (m_measure_pipeline) {
+                    if (m_decision_sends.size() < selection::StoppedStageTiming::capacity) {
+                        m_decision_sends.push_back({message.recovery_timestamp_us,
+                            selection::StoppedStageTiming::now(), selection::StoppedStageTiming::wallNow()});
+                    } else {
+                        ++m_decision_send_drops;
+                    }
+                }
                 m_decision_publisher->publish(message);
             }
             latest_control_decision = output->decision;
             const auto & recovery = output->recovery_trace;
             if (recovery.event) {
                 RCLCPP_INFO(m_node.get_logger(),
-                    "[recovery] vehicle=%d stamp_us=%llu event=%s reason=%s peer=%d",
+                    "[recovery] vehicle=%d stamp_us=%llu event=%s reason=%s peer=%d "
+                    "peer_report_us=%llu peer_state_us=%llu",
                     m_vehicle_id, static_cast<unsigned long long>(output->decision.recovery_timestamp_us),
-                    recovery.event, recovery.reason, recovery.peer);
+                    recovery.event, recovery.reason, recovery.peer,
+                    static_cast<unsigned long long>(recovery.peer_report_us),
+                    static_cast<unsigned long long>(recovery.peer_state_us));
             }
             RCLCPP_DEBUG(
                 m_node.get_logger(),

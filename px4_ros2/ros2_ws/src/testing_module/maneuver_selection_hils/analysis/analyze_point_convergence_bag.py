@@ -322,6 +322,8 @@ def read_bag(bag: Path):
             f"/common/px4_{vehicle}/interaction_graph_diagnostics")
         selected_topics.add(
             f"/common/px4_{vehicle}/trajectory_intent")
+        selected_topics.add(
+            f"/common/px4_{vehicle}/trajectory_intent/selected")
 
     reader = rosbag2_py.SequentialReader()
     reader.open(
@@ -451,7 +453,9 @@ def decision_records(messages, start_ns):
 
 def intent_records(messages):
     return [
-        messages.get(f"/common/px4_{vehicle}/trajectory_intent", [])
+        sorted(messages.get(f"/common/px4_{vehicle}/trajectory_intent", [])
+               + messages.get(f"/common/px4_{vehicle}/trajectory_intent/selected", []),
+               key=lambda item: item[0])
         for vehicle in range(AIRCRAFT_COUNT)
     ]
 

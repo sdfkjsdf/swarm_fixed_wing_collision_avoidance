@@ -317,7 +317,7 @@ void ThreeLapMission::update(const types::ControlSnapshot & snapshot, bool all_a
             const float right = (id <= 2 ? 1.F : -1.F)*component;
             const float target_n = north + (longitudinal*vn-right*ve)/speed;
             const float target_e = east + (longitudinal*ve+right*vn)/speed;
-            all_in_slot = peer.update_state && std::abs(now-peer.timestamp) <= .25
+            all_in_slot = peer.update_state && std::abs(now-peer.sourceTime()) <= .25
                 && std::hypot(peer.position[0]-target_n,peer.position[1]-target_e) <= (orbit_.sweep ? 8.F : 10.F);
             if (orbit_.sweep) {
                 // Compare with the rotating slot velocity, including the

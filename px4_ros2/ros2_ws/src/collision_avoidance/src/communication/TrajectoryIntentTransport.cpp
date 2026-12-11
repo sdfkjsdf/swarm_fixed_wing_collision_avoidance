@@ -177,7 +177,9 @@ TrajectoryIntentPublisher::TrajectoryIntentPublisher(
     bool measure_transport)
 : m_timing(measure_transport ? std::make_unique<TrajectoryTransportTimingBuffer>() : nullptr),
   m_publisher(node.create_publisher<collision_avoidance::msg::TrajectoryIntentBatch>(
-      topic_name, trajectoryIntentQos(history_depth)))
+      topic_name, trajectoryIntentQos(history_depth))),
+  m_selected_publisher(node.create_publisher<msg::TrajectoryIntent>(
+      topic_name + "/selected", trajectoryIntentQos(history_depth)))
 {
 }
 
@@ -200,6 +202,44 @@ bool TrajectoryIntentPublisher::publish(const TrajectoryIntentPackets & packets,
     return true;
 }
 
+bool TrajectoryIntentPublisher::publishRefresh(const TrajectoryIntentPackets & packets,
+    std::size_t count, const std::optional<estimation::TrajectoryIntentPacket> & selected)
+{
+    if (!selected || count != packets.size()
+        || packets.front().candidate_set_kind != estimation::CandidateSetKind::LegacyRoll)
+        return publish(packets, count);
+    const auto & p = *selected;
+    if (p.selection_epoch != packets.front().selection_epoch
+        || p.source_timestamp_us != packets.front().source_timestamp_us
+        || p.candidate_set_size != 1 || p.candidate_id >= packets.size()
+        || p.candidate_set_kind != estimation::CandidateSetKind::LegacyRoll) return false;
+    if (!m_published_epoch || *m_published_epoch != p.selection_epoch) {
+        if (!publish(packets, count)) return false;
+        m_published_epoch = p.selection_epoch;
+        return true;
+    }
+    // A fixed seven-slot batch would serialize all seven slots, even with count=1.
+    msg::TrajectoryIntent message;
+    message.source_timestamp_us = p.source_timestamp_us;
+    message.selection_epoch = p.selection_epoch;
+    message.candidate_id = p.candidate_id;
+    message.candidate_set_size = 1;
+    message.candidate_set_kind = static_cast<std::uint8_t>(p.candidate_set_kind);
+    message.candidate_input = p.candidate_input;
+    message.candidate_input_revision = p.candidate_input_revision;
+    message.initial_state = p.initial_state;
+    message.initial_covariance = p.initial_covariance;
+    message.initial_roll_setpoint_rad = p.initial_roll_setpoint_rad;
+    message.source_execution_input = p.source_execution_input;
+    message.source_execution_input_available = p.source_execution_input_available;
+    message.compressed_mean = encodeCompressedMean(p.compressed_mean);
+    const auto sent_ns = m_timing ? wallNowNs() : 0;
+    m_selected_publisher->publish(message);
+    if (m_timing) m_timing->append({p.source_timestamp_us, p.selection_epoch,
+        p.candidate_input_revision, sent_ns, 0, 0, p.candidate_id});
+    return true;
+}
+
 void TrajectoryIntentPublisher::writeStoppedTiming(std::ostream & out, int vehicle) const
 {
     writeTransportTiming(out, vehicle, -1, "tx", m_timing.get());
@@ -217,7 +257,7 @@ TrajectoryIntentSubscription::TrajectoryIntentSubscription(
         node.create_subscription<collision_avoidance::msg::TrajectoryIntentBatch>(
             topic_name,
             trajectoryIntentQos(history_depth),
-            [this, callback = std::move(callback)](
+            [this, callback](
                 collision_avoidance::msg::TrajectoryIntentBatch::ConstSharedPtr message,
                 const rclcpp::MessageInfo & info) {
                 const auto received_ns = m_timing ? wallNowNs() : 0;
@@ -240,6 +280,36 @@ TrajectoryIntentSubscription::TrajectoryIntentSubscription(
                     }
                 }
             });
+    m_selected_subscription = node.create_subscription<msg::TrajectoryIntent>(
+        topic_name + "/selected", trajectoryIntentQos(history_depth),
+        [this, callback = std::move(callback)](msg::TrajectoryIntent::ConstSharedPtr message,
+                                              const rclcpp::MessageInfo & info) {
+            const auto received_ns = m_timing ? wallNowNs() : 0;
+            if (message->candidate_set_size != 1
+                || message->candidate_id >= estimation::kManeuverCandidateCount
+                || message->candidate_set_kind != static_cast<std::uint8_t>(
+                    estimation::CandidateSetKind::LegacyRoll)) return;
+            estimation::TrajectoryIntentPacket p{};
+            p.source_timestamp_us = message->source_timestamp_us;
+            p.selection_epoch = message->selection_epoch;
+            p.candidate_id = message->candidate_id;
+            p.candidate_set_size = 1;
+            p.candidate_input = message->candidate_input;
+            p.candidate_input_revision = message->candidate_input_revision;
+            p.initial_state = message->initial_state;
+            p.initial_covariance = message->initial_covariance;
+            p.initial_roll_setpoint_rad = message->initial_roll_setpoint_rad;
+            p.source_execution_input = message->source_execution_input;
+            p.source_execution_input_available = message->source_execution_input_available;
+            p.compressed_mean = decodeCompressedMean(message->compressed_mean);
+            if (callback) callback(p);
+            if (m_timing) {
+                const auto & meta = info.get_rmw_message_info();
+                m_timing->append({p.source_timestamp_us, p.selection_epoch,
+                    p.candidate_input_revision, received_ns, meta.source_timestamp,
+                    meta.received_timestamp, p.candidate_id});
+            }
+        });
 }
 
 void TrajectoryIntentSubscription::writeStoppedTiming(

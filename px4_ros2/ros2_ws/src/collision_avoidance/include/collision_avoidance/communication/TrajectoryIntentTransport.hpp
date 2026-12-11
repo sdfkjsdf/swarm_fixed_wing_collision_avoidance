@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <collision_avoidance/msg/trajectory_intent.hpp>
 #include <ostream>
 #include <string>
 
@@ -54,12 +56,17 @@ public:
         bool measure_transport = false);
 
     bool publish(const TrajectoryIntentPackets & packets, std::size_t count);
+    // The first delivered refresh of an epoch always carries the complete library.
+    bool publishRefresh(const TrajectoryIntentPackets & packets, std::size_t count,
+        const std::optional<estimation::TrajectoryIntentPacket> & selected);
     void writeStoppedTiming(std::ostream & out, int vehicle) const;
 
 private:
     std::unique_ptr<TrajectoryTransportTimingBuffer> m_timing;
     rclcpp::Publisher<collision_avoidance::msg::TrajectoryIntentBatch>::SharedPtr
         m_publisher;
+    rclcpp::Publisher<msg::TrajectoryIntent>::SharedPtr m_selected_publisher;
+    std::optional<std::uint64_t> m_published_epoch;
 };
 
 class TrajectoryIntentSubscription
@@ -80,6 +87,7 @@ private:
     std::unique_ptr<TrajectoryTransportTimingBuffer> m_timing;
     rclcpp::Subscription<collision_avoidance::msg::TrajectoryIntentBatch>::SharedPtr
         m_subscription;
+    rclcpp::Subscription<msg::TrajectoryIntent>::SharedPtr m_selected_subscription;
 };
 
 }  // namespace collision_avoidance::communication

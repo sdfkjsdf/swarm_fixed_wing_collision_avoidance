@@ -39,6 +39,14 @@ public:
         float dt,
         TrajectoryCone & cone) const;
 
+    // Use when a tracker has already supplied the mean at the end of dt.
+    bool propagateCovarianceOneStep(
+        const TrajectoryPredict & predictor,
+        const PredictInput & input,
+        float dt,
+        const PredictState & linearization_state,
+        PredictStateCovariance & covariance) const;
+
     static bool covarianceIsFiniteAndPsd(
         const PredictStateCovariance & covariance,
         float tolerance = 1.0e-8F);
@@ -49,13 +57,6 @@ private:
         const PredictInput & input,
         float dt,
         PredictState & state,
-        PredictStateCovariance & covariance) const;
-
-    bool propagateCovarianceOneStep(
-        const TrajectoryPredict & predictor,
-        const PredictInput & input,
-        float dt,
-        const PredictState & linearization_state,
         PredictStateCovariance & covariance) const;
 
     UncertaintyParams m_params;

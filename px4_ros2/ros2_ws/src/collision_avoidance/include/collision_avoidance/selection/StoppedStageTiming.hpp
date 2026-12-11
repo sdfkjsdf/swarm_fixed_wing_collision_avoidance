@@ -26,6 +26,20 @@ struct BeliefTimingRecord
     std::uint64_t enqueue_ns{0}, dispatch_ns{0}, accepted_ns{0};
     bool accepted{false};
 };
+// Captured by the state owner, before the activation checks. One row per peer.
+struct PeerClockObservation
+{
+    int peer{};
+    std::uint64_t decision_us{}, evaluation_ns{}, evaluation_wall_ns{};
+    std::uint64_t belief_us{}, belief_enqueue_ns{}, peer_report_us{}, peer_nominal_us{};
+    std::uint64_t peer_callback_ns{}, peer_callback_wall_ns{}, peer_state_us{};
+};
+struct EvaluationClockRecord
+{
+    std::uint64_t scheduled_us{}, reference_us{}, applied_us{}, state_us{};
+    std::int64_t wall_us{}, uncertainty_us{};
+    bool fault{}, observed_only{};
+};
 struct PipelineTimingRecord
 {
     std::uint64_t source_us{0}, start_ns{0}, drain_end_ns{0}, end_ns{0};
@@ -53,6 +67,27 @@ struct StoppedStageTiming
     std::size_t pipeline_size{0}, belief_size{0};
     std::uint64_t pipeline_dropped{0}, belief_dropped{0};
 
+    std::array<EvaluationClockRecord, capacity> clock_records{};
+    std::size_t clock_count{}, clock_dropped{};
+    void appendClock(const EvaluationClockRecord & r) noexcept
+    {
+        if (clock_count == capacity) { ++clock_dropped; return; }
+        clock_records[clock_count++] = r;
+    }
+
+    std::array<PeerClockObservation, capacity> peer_clocks{};
+    std::size_t peer_clock_count{};
+    std::uint64_t peer_clock_dropped{};
+    void appendPeerClock(const PeerClockObservation & r) noexcept
+    {
+        if (peer_clock_count == capacity) { ++peer_clock_dropped; return; }
+        peer_clocks[peer_clock_count++] = r;
+    }
+    static std::uint64_t wallNow() noexcept
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
     static std::uint64_t now() noexcept
     {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -105,6 +140,24 @@ struct StoppedStageTiming
         }
         out << "[stop-pipeline-end]," << vehicle << ',' << pipeline_size << ','
             << belief_size << '\n';
+        for (std::size_t i = 0; i < clock_count; ++i) {
+            const auto & r = clock_records[i];
+            out << "[stop-evaluation-clock]," << vehicle << ',' << r.scheduled_us << ','
+                << r.wall_us << ',' << r.reference_us << ',' << r.applied_us << ','
+                << r.state_us << ',' << r.uncertainty_us << ',' << r.fault << ','
+                << r.observed_only << '\n';
+        }
+        if (clock_count) out << "[stop-evaluation-clock-end]," << vehicle << ','
+            << clock_count << ',' << clock_dropped << '\n';
+        for (std::size_t i = 0; i < peer_clock_count; ++i) {
+            const auto & r = peer_clocks[i];
+            out << "[stop-peer-clock]," << vehicle << ',' << r.peer << ',' << r.decision_us
+                << ',' << r.evaluation_ns << ',' << r.evaluation_wall_ns << ',' << r.belief_us
+                << ',' << r.belief_enqueue_ns << ',' << r.peer_report_us << ',' << r.peer_nominal_us
+                << ',' << r.peer_callback_ns << ',' << r.peer_callback_wall_ns << ',' << r.peer_state_us << '\n';
+        }
+        out << "[stop-peer-clock-end]," << vehicle << ',' << peer_clock_count << ','
+            << peer_clock_dropped << '\n';
     }
 };
 }  // namespace collision_avoidance::selection

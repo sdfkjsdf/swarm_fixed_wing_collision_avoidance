@@ -78,6 +78,12 @@ public:
         const collision_avoidance::selection::ManeuverSelectionDecision & decision);
 
     void observePeerIntent(int peer, const collision_avoidance::estimation::TrajectoryIntentPacket & packet);
+    using PeerStateCallback = std::function<void(
+        const collision_avoidance::formation::AlignedPeerState &)>;
+    void setPeerStateCallback(PeerStateCallback callback)
+    {
+        m_peer_state_callback_mt = std::move(callback);
+    }
     void setPeerPredictorParams(const collision_avoidance::estimation::PredictParams & params)
     {
         m_peer_predictor.setParams(params);
@@ -101,7 +107,10 @@ public:
         m_dcpa_odometry_callback_mt = std::move(callback);
     }
 
-    void setSitlLockstep(bool enabled) { m_sitl_lockstep_mt = enabled; }
+    void setEvaluationClock(std::shared_ptr<collision_avoidance::selection::EvaluationClock> clock)
+    {
+        m_clock = std::move(clock);
+    }
 
     void setNominalSetpointCallback(
         std::function<void(
@@ -166,9 +175,10 @@ private:
                collision_avoidance::types::kMaxAgents> m_state_for_control_mt{};
     std::array<collision_avoidance::formation::PeerTrack, collision_avoidance::types::kMaxAgents> m_peer_tracks_mt{};
     collision_avoidance::estimation::TrajectoryPredict m_peer_predictor{collision_avoidance::estimation::PredictParams{}};
-    std::uint64_t m_self_sample_us{}, m_first_self_sample_us{};
+    std::uint64_t m_first_self_sample_us{};
     collision_avoidance::types::AgentUpdateFlags m_agent_updated_mt{};
     void queueFormationSnapshot();
+    void collectGuidanceOutput();
     using OrbitPhase = collision_avoidance::guidance::OrbitPhase;
     void publishOrbitPhase(OrbitPhase phase);
     std::optional<collision_avoidance::guidance::ThreeLapMission> m_three_lap_leader_mt;
@@ -207,7 +217,8 @@ private:
     };
     collision_avoidance::common::SpscQueue<TimedSetpoint,
         collision_avoidance::types::kSetpointQueueCapacity> m_output_queue_rt2mt{};
-    bool m_sitl_lockstep_mt{};
+    std::shared_ptr<collision_avoidance::selection::EvaluationClock> m_clock;
+    std::uint64_t m_last_frame_mt{};
     std::uint64_t m_output_sample_us_mt{};
 
     /* ── mt: updateSetpoint 의 hold-last 버퍼 ── */
@@ -241,6 +252,7 @@ private:
         m_maneuver_decision_mt{};
     bool m_has_maneuver_decision_mt{false};
     bool m_collision_avoidance_shadow_only_mt{true};
+    PeerStateCallback m_peer_state_callback_mt;
     DcpaOdometryCallback m_dcpa_odometry_callback_mt;
     std::function<void(bool)> m_maneuver_activation_gate_callback_mt;
     std::function<void(
@@ -248,7 +260,6 @@ private:
             ManeuverSelectionNominalSetpointSnapshot &)>
         m_nominal_setpoint_callback_mt;
     std::uint64_t m_latest_self_state_timestamp_us_mt{0};
-    std::uint64_t m_latest_self_state_received_steady_us_mt{0};
     std::uint64_t m_last_published_setpoint_timestamp_us_mt{0};
     std::function<void(const collision_avoidance::selection::
         ManeuverSelectionPublishedSetpointSnapshot &)>

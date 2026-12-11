@@ -64,16 +64,18 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
                     Eigen::Map<const Eigen::Vector3f>(msg->position.data()),
                     Eigen::Map<const Eigen::Vector3f>(msg->velocity.data())};
                 if (!measured.pos.allFinite() || !measured.vel.allFinite()) return;
+                if (!m_clock) return;
+                if (n == m_vehicle_id) m_clock->observeSimulationTime(msg->timestamp);
+                const auto now = m_clock->sample().reference_us;
+                auto & track = m_peer_tracks_mt[n];
+                if (!now || (sample > now && sample-now > track.lifetime_us)
+                    || sample <= track.odometryTime()) return;
+                track.observeOdometry(sample, measured, msg->reset_counter);
+                m_agent_updated_mt[n] = true;
                 if (n != m_vehicle_id) {
-                    if (!m_self_sample_us || sample > m_self_sample_us + collision_avoidance::formation::PeerTrack::lifetime_us
-                        || sample <= m_peer_tracks_mt[n].odometryTime()) return;
-                    m_peer_tracks_mt[n].observeOdometry(sample, measured, msg->reset_counter);
-                    m_agent_updated_mt[n] = true;
                     queueFormationSnapshot();
                     return;
                 }
-                if (sample <= m_self_sample_us) return;
-                m_self_sample_us = sample;
                 if (m_leader_follower && m_leader_follower->orbitEnabled()) {
                     const float floor = collision_avoidance::control::measuredBankMinimumEas(
                         msg->q, m_minimum_level_eas, m_maximum_eas);
@@ -81,16 +83,9 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
                 }
                 if (!m_first_self_sample_us) m_first_self_sample_us = sample;
                 m_state_for_control_mt[n].check_vehicle_id  = n;
-                m_state_for_control_mt[n].position          = msg->position;
-                m_state_for_control_mt[n].velocity          = msg->velocity;
                 m_state_for_control_mt[n].position_variance = msg->position_variance;
                 m_state_for_control_mt[n].velocity_variance = msg->velocity_variance;
-                m_state_for_control_mt[n].timestamp         = sample * 1e-6;
                 m_latest_self_state_timestamp_us_mt = msg->timestamp;
-                m_latest_self_state_received_steady_us_mt =
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now().time_since_epoch()).count();
-
                 /* ── alt_hold P-제어 reference 캡처 ──
                    self 의 첫 유효 odometry 시 한 번만 캡처. onActivate 가 valid=false
                    로 리셋해두므로, 매 활성화마다 새로운 reference 가 잡힘.
@@ -104,7 +99,6 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
                         m_ref_pos_d_mt);
                 }
 
-                m_agent_updated_mt[n] = true;
                 queueFormationSnapshot();
             });
 
@@ -289,33 +283,50 @@ FormationMode::~FormationMode()
 void FormationMode::queueFormationSnapshot()
 {
     using collision_avoidance::formation::PeerTrack;
-    if (!m_agent_updated_mt[m_vehicle_id]) return;
+    collectGuidanceOutput();
+    if (!m_clock || !m_agent_updated_mt[m_vehicle_id]) return;
+    const auto frame = collision_avoidance::selection::controlFrame(m_clock->sample().reference_us);
+    if (!frame || frame <= m_last_frame_mt) return;
     // A newer cooperative state can supply a peer whose odometry was delayed.
     // A completely lost peer stops gating the snapshot when its track expires.
     for (int peer = 0; peer < m_total_agent_num; ++peer) {
         // Leader-follower only needs the leader track, evaluated at each ownship update.
         if (m_leader_follower) break;
-        if (m_agent_updated_mt[peer] || m_peer_tracks_mt[peer].hasExecutionAfterOdometryAt(m_self_sample_us)) continue;
+        if (m_agent_updated_mt[peer] || m_peer_tracks_mt[peer].hasExecutionAfterOdometryAt(frame)) continue;
         auto last = m_peer_tracks_mt[peer].odometryTime();
         if (!last) last = m_first_self_sample_us;
-        if (m_self_sample_us <= last || m_self_sample_us - last < PeerTrack::lifetime_us) return;
+        if (frame <= last || frame - last < PeerTrack::lifetime_us) return;
     }
     collision_avoidance::types::ControlSnapshot snapshot{};
+    snapshot.timestamp = frame * 1.e-6;
     snapshot.num_agents = m_total_agent_num;
     snapshot.agents[m_vehicle_id] = m_state_for_control_mt[m_vehicle_id];
     for (int peer = 0; peer < m_total_agent_num; ++peer) {
         const bool checking_slots = m_three_lap_leader_mt &&
             (m_sweep_mode || m_three_lap_leader_mt->phase() == OrbitPhase::Join);
-        if (peer == m_vehicle_id || (m_leader_follower && peer != 0 && !checking_slots
-            && !m_rejoining_mt2rt.load())) continue;
+        const bool ownship = peer == m_vehicle_id;
+        const bool needed_by_guidance = ownship || !m_leader_follower || peer == 0 || checking_slots
+            || m_rejoining_mt2rt.load();
+        if (!needed_by_guidance && !m_peer_state_callback_mt) continue;
         collision_avoidance::estimation::PoseVel predicted;
-        if (m_peer_tracks_mt[peer].at(m_self_sample_us, m_peer_predictor, predicted)
-            == PeerTrack::Model::Unavailable) continue;
+        collision_avoidance::formation::AlignedPeerState aligned;
+        std::uint64_t source{};
+        if (m_peer_tracks_mt[peer].at(frame, m_peer_predictor, predicted,
+                (!ownship && m_peer_state_callback_mt) ? &aligned : nullptr, &source) == PeerTrack::Model::Unavailable) {
+            if (ownship) return;
+            continue;
+        }
+        if (aligned.source_us && m_peer_state_callback_mt) {
+            aligned.vehicle_id = peer;
+            m_peer_state_callback_mt(aligned);
+        }
+        if (!needed_by_guidance) continue;
         auto & state = snapshot.agents[peer];
         Eigen::Map<Eigen::Vector3f>(state.position.data()) = predicted.pos;
         Eigen::Map<Eigen::Vector3f>(state.velocity.data()) = predicted.vel;
         state.update_state = true;
-        state.timestamp = m_peer_tracks_mt[peer].odometryTime()*1.e-6;
+        state.timestamp = snapshot.timestamp;
+        state.source_timestamp = source * 1.e-6;
     }
     if (m_orbit_mission_active_mt && m_three_lap_leader_mt) {
         const auto old_phase = m_three_lap_leader_mt->phase();
@@ -325,7 +336,7 @@ void FormationMode::queueFormationSnapshot()
             for (int i=1; i<5; ++i) {
                 const auto & peer_state = snapshot.agents[i];
                 ready = ready && m_sweep_ready[i-1] && peer_state.update_state
-                    && std::abs(snapshot.agents[0].timestamp-peer_state.timestamp) <= .25;
+                    && std::abs(snapshot.timestamp-peer_state.sourceTime()) <= .25;
             }
         }
         m_three_lap_leader_mt->update(snapshot,ready);
@@ -333,15 +344,57 @@ void FormationMode::queueFormationSnapshot()
             RCLCPP_INFO(_node.get_logger(), "[Formation] mission lap=%u", m_three_lap_leader_mt->completedLaps());
         if (old_phase != m_three_lap_leader_mt->phase()) publishOrbitPhase(m_three_lap_leader_mt->phase());
     }
-    m_input_queue_mt2rt.try_push(snapshot);
+    if (!m_input_queue_mt2rt.try_push(snapshot)) return;
+    m_last_frame_mt = frame;
     m_agent_updated_mt.fill(false);
+}
+
+void FormationMode::collectGuidanceOutput()
+{
+    // PX4 may publish slower than the guidance producer. Apply its latest completed frame.
+    const auto pending = m_output_queue_rt2mt.sizeForConsumer();
+    for (std::size_t i = 0; i < pending; ++i) {
+        const auto output = *m_output_queue_rt2mt.try_pop();
+        m_last_output_mt = output.command;
+        m_output_sample_us_mt = output.sample_us;
+        m_has_last_output_mt = true;
+    }
+    if (!m_clock) return;
+    const bool was_available = m_has_last_output_mt;
+    const auto now = m_clock->sample().reference_us;
+    if (!now || now < m_output_sample_us_mt
+        || now - m_output_sample_us_mt >= collision_avoidance::formation::PeerTrack::lifetime_us)
+        m_has_last_output_mt = false;
+
+    if (m_orbit_mission_active_mt && m_nominal_setpoint_callback_mt
+        && (pending || (was_available && !m_has_last_output_mt))) {
+        collision_avoidance::selection::
+            ManeuverSelectionNominalSetpointSnapshot snapshot;
+        // A queued or held target belongs to the state used by guidance.
+        // New odometry at delivery must not re-date an older command.
+        snapshot.timestamp_us = m_output_sample_us_mt;
+        snapshot.valid = m_has_last_output_mt
+            && !m_last_output_mt.is_fallback
+            && snapshot.timestamp_us > 0;
+        if (snapshot.valid) {
+            snapshot.ground_speed_command_mps = m_last_output_mt.airspeed;
+            snapshot.altitude_command_m =
+                std::isfinite(m_last_output_mt.height_setpoint)
+                ? -static_cast<double>(m_last_output_mt.height_setpoint)
+                : std::numeric_limits<double>::quiet_NaN();
+            snapshot.lateral_acceleration_px4_mps2 =
+                m_last_output_mt.lateral_acceleration;
+        }
+        m_nominal_setpoint_callback_mt(snapshot);
+    }
 }
 
 void FormationMode::observePeerIntent(
     int peer, const collision_avoidance::estimation::TrajectoryIntentPacket & packet)
 {
-    if (m_self_sample_us && packet.source_timestamp_us <= m_self_sample_us
-            + collision_avoidance::formation::PeerTrack::lifetime_us) {
+    const auto now = m_clock ? m_clock->sample().reference_us : 0;
+    if (now && (packet.source_timestamp_us <= now || packet.source_timestamp_us - now
+            <= collision_avoidance::formation::PeerTrack::lifetime_us)) {
         m_peer_tracks_mt[peer].observeIntent(packet);
     }
 }
@@ -455,39 +508,7 @@ void FormationMode::updateSetpoint(float /*dt_s*/)
         m_cruise_altitude_amsl);
 
     /* (1) rt_thread 가 push 한 최신 setpoint pop */
-    const auto maybe_out = m_output_queue_rt2mt.try_pop();
-
-    if (maybe_out.has_value()) {
-        m_last_output_mt = maybe_out->command;
-        m_output_sample_us_mt = maybe_out->sample_us;
-        m_has_last_output_mt = true;
-    } else if (m_has_last_output_mt) {
-        /* (2) queue 비었지만 이전에 한 번이라도 받아본 적 있음 → hold last (ZOH) */
-        RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 1000,
-            "[Formation] output_queue 비어있음 → hold last (ZOH)");
-    }
-
-    if (m_nominal_setpoint_callback_mt) {
-        collision_avoidance::selection::
-            ManeuverSelectionNominalSetpointSnapshot snapshot;
-        // A queued or held target belongs to the state used by guidance.
-        // New odometry at delivery must not re-date an older command.
-        snapshot.timestamp_us = m_sitl_lockstep_mt
-            ? m_output_sample_us_mt : m_latest_self_state_timestamp_us_mt;
-        snapshot.valid = m_has_last_output_mt
-            && !m_last_output_mt.is_fallback
-            && snapshot.timestamp_us > 0;
-        if (snapshot.valid) {
-            snapshot.ground_speed_command_mps = m_last_output_mt.airspeed;
-            snapshot.altitude_command_m =
-                std::isfinite(m_last_output_mt.height_setpoint)
-                ? -static_cast<double>(m_last_output_mt.height_setpoint)
-                : std::numeric_limits<double>::quiet_NaN();
-            snapshot.lateral_acceleration_px4_mps2 =
-                m_last_output_mt.lateral_acceleration;
-        }
-        m_nominal_setpoint_callback_mt(snapshot);
-    }
+    collectGuidanceOutput();
 
     if (avoidanceOverrideRequested()) {
         publishAvoidanceSetpoint();
@@ -650,18 +671,16 @@ void FormationMode::recordPublishedSetpoint(
 {
     if (!m_published_setpoint_callback_mt
         || m_latest_self_state_timestamp_us_mt == 0) return;
-    const auto now_us = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
     collision_avoidance::selection::ManeuverSelectionPublishedSetpointSnapshot snapshot;
-    // Stay in the ownship/common-state clock on ARM and x86. Local wall clocks
-    // need not agree. This receive-time anchor is approximate: odometry
-    // transport age and subsequent PX4 command receipt are not measured here.
-    snapshot.timestamp_us = m_latest_self_state_timestamp_us_mt
-        + (now_us - m_latest_self_state_received_steady_us_mt);
-    // Receive jitter must not reverse the order of actual publications.
-    snapshot.timestamp_us = std::max(snapshot.timestamp_us,
-        m_last_published_setpoint_timestamp_us_mt + 1);
+    // Publication is an event between frames. Preserve its actual common-clock time.
+    snapshot.timestamp_us = m_clock->sample().reference_us;
+    if (!snapshot.timestamp_us || snapshot.timestamp_us < m_last_published_setpoint_timestamp_us_mt) {
+        if (!m_last_published_setpoint_timestamp_us_mt) return;
+        // Mark the unknown interval so prediction cannot integrate through it.
+        snapshot.timestamp_us = m_last_published_setpoint_timestamp_us_mt;
+        m_published_setpoint_callback_mt(snapshot);
+        return;
+    }
     m_last_published_setpoint_timestamp_us_mt = snapshot.timestamp_us;
     // These lateral paths publish EAS, not an altitude/height-rate command.
     // Retain the predictor's existing ground-speed and level-flight convention.
@@ -685,6 +704,8 @@ void FormationMode::traceSetpoint(
     trace.event = 4;
     trace.vehicle_id = m_vehicle_id;
     trace.state_timestamp_us = m_latest_self_state_timestamp_us_mt;
+    trace.evaluation_timestamp_us = avoidance ? m_maneuver_decision_mt.recovery_timestamp_us
+                                             : m_output_sample_us_mt;
     trace.epoch = m_maneuver_decision_mt.local_selection_epoch;
     trace.candidate_id = m_maneuver_decision_mt.ownship_candidate_id;
     trace.input_revision = m_maneuver_decision_mt.selected_candidate_input_revisions[m_vehicle_id];

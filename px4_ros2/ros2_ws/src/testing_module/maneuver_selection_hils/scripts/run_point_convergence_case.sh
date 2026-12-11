@@ -248,6 +248,7 @@ AGENT_LIB_DIR=${MICRO_XRCE_AGENT_LIB_DIR:-$(dirname "${AGENT_BIN}")/../lib}
 GUIDANCE_RUNNER=$(ros2 pkg prefix collision_avoidance)/lib/collision_avoidance/run_guidance_vehicle.sh
 AGENT_PIDS=()
 GUIDANCE_PIDS=()
+CLOCK_PID=""
 SIM_PID=""
 BAG_PID=""
 TRUTH_PID=""
@@ -269,6 +270,10 @@ cleanup() {
         wait "${TRUTH_PID}" || true
     fi
     stop_bag
+    if [[ -n "${CLOCK_PID}" ]]; then
+        kill -TERM "${CLOCK_PID}" 2>/dev/null || true
+        wait "${CLOCK_PID}" 2>/dev/null || true
+    fi
     for pid in "${GUIDANCE_PIDS[@]}"; do
         kill -TERM "${pid}" 2>/dev/null || true
     done
@@ -307,9 +312,21 @@ import sys
 import yaml
 with open(sys.argv[1]) as stream:
     config = yaml.safe_load(stream) or {}
-print(int(config.get("/**", {}).get("ros__parameters", {}).get("amac_sitl_lockstep") is True))
+params = config.get("/**", {}).get("ros__parameters", {})
+print(int(params.get("amac_sitl_lockstep") is True))
 PYCLOCK
 ) || exit 2
+remote_clock=""
+if [[ "$lockstep" != 1 ]]; then
+    if [[ "${PX4_PARAM_UXRCE_DDS_SYNCT:-1}" != 1 ]]; then
+        echo "[run] live evaluation needs real-time PX4 timestamp translation" >&2
+        exit 2
+    fi
+    export PX4_PARAM_UXRCE_DDS_SYNCT=1
+    if [[ -n "$REMOTE_GUIDANCE_ID" ]]; then
+        remote_clock="/dev/shm/amac-clock-$(cat /proc/sys/kernel/random/uuid)"
+    fi
+fi
 if [[ "${lockstep}" == 1 ]]; then
     if [[ -n "${REMOTE_GUIDANCE_ID}" || "${LOCAL_GUIDANCE_IDS_CSV}" != "0,1,2,3,4" ]]; then
         echo "[run] amac_sitl_lockstep requires five local Gazebo instances" >&2
@@ -458,14 +475,20 @@ launch_guidance() {
 }
 
 for vehicle in "${LOCAL_GUIDANCE_IDS[@]}"; do
-    launch_guidance "${vehicle}" "${GUIDANCE_RUNNER}" \
+    launch_guidance "${vehicle}" "${GUIDANCE_RUNNER}" AMAC_CLOCK_SOURCE=local \
         GUIDANCE_CONFIG="${GUIDANCE_CONFIG}" \
         AMAC_POLICY_CONFIG="${AMAC_POLICY_CONFIG}"
 done
 if [[ -n "${REMOTE_GUIDANCE_ID}" ]]; then
-    launch_guidance "${REMOTE_GUIDANCE_ID}" "${REMOTE_GUIDANCE_LAUNCHER}" \
+    launch_guidance "${REMOTE_GUIDANCE_ID}" "${REMOTE_GUIDANCE_LAUNCHER}" AMAC_CLOCK_SOURCE="$remote_clock" \
         GUIDANCE_CONFIG_NAME="$(basename "${GUIDANCE_CONFIG}")" \
         AMAC_POLICY_CONFIG_NAME="$(basename "${AMAC_POLICY_CONFIG}")"
+    if [[ -n "$remote_clock" ]]; then
+        python3 "${SCRIPT_DIR}/hybrid_evaluation_clock.py" "${REMOTE_SSH_TARGET}" \
+            "${REMOTE_CONTAINER_NAME:-collision-avoidance-hils-agent-${REMOTE_GUIDANCE_ID}}" \
+            "$remote_clock" > "${LOG_DIR}/evaluation_clock.log" 2>&1 &
+        CLOCK_PID=$!
+    fi
 fi
 
 echo "[run] waiting for all five guidance nodes to register"

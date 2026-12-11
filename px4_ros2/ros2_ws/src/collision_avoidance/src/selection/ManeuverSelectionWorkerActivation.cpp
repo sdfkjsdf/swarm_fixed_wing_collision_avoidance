@@ -235,6 +235,16 @@ bool ManeuverSelectionWorker::buildActivationSample(
                 remote_intent = &nominal.candidates[remote_index][0];
             }
         }
+        // A compact update describes just one command. Use it only when the
+        // selected identity matches, and never in place of a newer full set.
+        const auto & live = m_live_peer_intents[remote_index];
+        if (!remote_intent && !m_selected_v4_cutover && live.valid
+            && live.intent.candidate_id == remote_candidate_id
+            && live.intent.candidate_input_revision == remote_candidate_input_revision
+            && live.intent.source_timestamp_us <= now_us
+            && live.intent.source_timestamp_us > cache->source_timestamp_us) {
+            remote_intent = &live.intent;
+        }
         if (remote_intent == nullptr
             && cache->count > 0 && cache->count == cache->expected_count
             && ((m_selected_v4_cutover
@@ -520,11 +530,22 @@ const estimation::ReceivedTrajectoryIntent * ManeuverSelectionWorker::latestPeer
     };
     consider_cache(m_remote_caches[id]);
     consider_cache(m_remote_previous_caches[id]);
+    const auto & live = m_live_peer_intents[id];
+    if (live.valid && (!anchor || live.intent.source_timestamp_us > anchor->source_timestamp_us))
+        anchor = &live.intent;
     return anchor;
 }
 
 // Use current flight vectors at a common timestamp. A hypothetical roll
 // candidate or a nominal guidance setpoint is not a measured flight vector.
+bool ManeuverSelectionWorker::peerStateAt(std::size_t id,
+    const estimation::ReceivedTrajectoryIntent & source, std::uint64_t now,
+    estimation::PredictState & state, estimation::PredictStateCovariance & covariance) const
+{
+    return m_input_storage->peers[id].resolve(source, now, m_receiver,
+        m_predictor, m_uncertainty, state, covariance);
+}
+
 bool ManeuverSelectionWorker::dcpaClear(std::uint64_t now_us) const
 {
     const auto affected = m_dcpa.affected();
@@ -558,7 +579,7 @@ bool ManeuverSelectionWorker::dcpaClear(std::uint64_t now_us) const
         estimation::PredictStateCovariance covariance{};
         if (!m_dcpa.observedSinceEntry(j, m_latest_state_sample_timestamp_us)
             || !anchor || !CpaGuardReturn::fresh(now_us, anchor->source_timestamp_us, max_age)
-            || !m_receiver.executionStateAt(*anchor, now_us, peer, covariance)) {
+            || !peerStateAt(j, *anchor, now_us, peer, covariance)) {
             return false;
         }
         const auto peer_velocity = velocity(peer);
@@ -587,7 +608,7 @@ bool ManeuverSelectionWorker::peerRecoveryIntent(std::size_t id, std::uint64_t n
     return report.command_execution_requested && anchor
         && CpaGuardReturn::fresh(now_us, report.recovery_timestamp_us, age)
         && CpaGuardReturn::fresh(now_us, anchor->source_timestamp_us, age)
-        && m_receiver.executionStateAt(*anchor, now_us, state, covariance)
+        && peerStateAt(id, *anchor, now_us, state, covariance)
         && m_sender.buildForCandidateInput(now_us, report.ownship_candidate_id,
             report.recovery_input, state, covariance, packet, m_selection_epoch)
         && m_receiver.receive(packet, m_peer_recovery_intents[id]);
@@ -621,14 +642,28 @@ bool ManeuverSelectionWorker::recoveryCommand(
             {vb[0]-va[0], vb[1]-va[1], vb[2]-va[2]});
     };
 
+    // A late status can never authorize a step or a handoff. One silent
+    // nominal peer may instead be covered by an independent odometry check
+    // and a forecast of every advertised maneuver for the unchanged input.
+    int delayed_peer = -1;
     double smallest = std::numeric_limits<double>::infinity();
     float course = 0.F;
     for (int j=0; j<m_params.total_agent_count; ++j) {
         if (j == m_params.vehicle_id) continue;
         const auto & report = m_remote_decision_caches[j].decision;
-        if (!CpaGuardReturn::fresh(now_us, report.recovery_timestamp_us, 2*period))
-            return reject(report.recovery_timestamp_us > now_us ? "future_report" : "stale_report", j);
-        if (!CpaGuardReturn::fresh(now_us, nominal.state_stamps[j], 2*period))
+        const auto stamp = report.recovery_timestamp_us;
+        if (stamp > now_us) return reject("future_report", j);
+        if (!CpaGuardReturn::fresh(now_us, stamp, 2*period)) {
+            if (!m_params.recovery_report_gap_hold || !hold_only || !nominal.valid
+                || delayed_peer >= 0
+                || report.activation_requested || report.recovery_active
+                || !CpaGuardReturn::fresh(now_us, stamp, 3*period)
+                || !CpaGuardReturn::fresh(stamp, report.nominal_setpoint_timestamp_us, 2*period))
+                return reject("stale_report", j);
+            delayed_peer = j;
+        }
+        const auto state_limit = (j == delayed_peer ? 3 : 2) * period;
+        if (!CpaGuardReturn::fresh(now_us, nominal.state_stamps[j], state_limit))
             return reject("peer_state_age", j);
         if (!m_remote_decision_caches[j].valid || !report.coordination_qualified
             || report.activation_timestamp_us > now_us || report.local_activation_request_timestamp_us > now_us
@@ -659,24 +694,67 @@ bool ManeuverSelectionWorker::recoveryCommand(
         for (int j=0; j<m_params.total_agent_count; ++j) {
             if (j == m_params.vehicle_id) continue;
             const auto & peer = nominal.candidates[j][0];
+            DcpaTermination::Budgets budgets{};
             const auto clear = [&](const estimation::ReceivedTrajectoryIntent & motion) {
                 CombinationEvaluation pair;
                 if (!m_pair_evaluator.evaluatePair(now_us, proposal, motion, pair)
                     || !std::isfinite(pair.ad_m)) return reject("pair_evaluation", j);
                 if (!pair.feasible || pair.ad_m < m_params.release_margin_m)
-                    return reject(&motion == &peer ? "nominal_ad" : "active_ad", j);
+                    return reject(&motion == &peer ? "nominal_ad" :
+                        j == delayed_peer ? "hold_peer_ad" : "active_ad", j);
+                if (j == delayed_peer) {
+                    if (!std::isfinite(pair.masd_m) || pair.masd_m <= 0.)
+                        return reject("hold_peer_budget", j);
+                    budgets[j] = std::max(budgets[j], pair.masd_m);
+                }
                 if (!(m_dcpa.affected() & (std::uint32_t{1} << j))) return true;
                 const auto other = m_predictor.stepRK4(peer.cone.front().mean,
                                                         motion.candidate_input, dt);
                 const auto va = velocity(next), vb = velocity(other);
                 return m_dcpa.pairClear(j, now_us,
                     std::min(m_latest_belief_timestamp_us, nominal.state_stamps[j]),
-                    2*period, {double(other.p_n)-next.p_n, double(other.p_e)-next.p_e,
+                    (j == delayed_peer ? 3 : 2)*period,
+                    {double(other.p_n)-next.p_n, double(other.p_e)-next.p_e,
                                double(next.h)-other.h},
                     {vb[0]-va[0], vb[1]-va[1], vb[2]-va[2]}) || reject("next_dcpa", j);
             };
             const auto * active = nominal.active_peer_intents[j];
             if (!clear(peer) || (active && !clear(*active))) return false;
+            if (j != delayed_peer) continue;
+
+            // Never infer continued nominal flight from a silent peer. Align
+            // the last published input and each roll alternative to this
+            // decision instant. This is a fixed validation set, not a search.
+            const auto & set = m_remote_caches[j];
+            const auto * anchor = latestPeerAnchor(j);
+            estimation::PredictState state{};
+            estimation::PredictStateCovariance covariance{};
+            if (!anchor || !anchor->source_execution_input_available
+                || set.source_timestamp_us != nominal.state_stamps[j]
+                || set.candidate_set_kind != estimation::CandidateSetKind::LegacyRoll
+                || set.count != kExhaustiveCandidatesPerAircraft || set.count != set.expected_count
+                || !CpaGuardReturn::fresh(now_us, m_latest_belief_timestamp_us, 2*period)
+                || !peerStateAt(j, *anchor, now_us, state, covariance))
+                return reject("hold_peer_inputs", j);
+            for (std::size_t k = 0; k <= set.count; ++k) {
+                const auto & input = k == set.count ? anchor->source_execution_input
+                                                    : set.candidates[k].candidate_input;
+                estimation::ReceivedTrajectoryIntent alternative;
+                if (!m_sender.buildForCandidateInput(now_us, kRollZeroId, input,
+                        state, covariance, packet, m_selection_epoch)
+                    || !m_receiver.receive(packet, alternative))
+                    return reject("hold_peer_forecast", j);
+                if (!clear(alternative)) return false;
+            }
+            // Also cover peers outside the original threat mask. Both
+            // independent measurements must postdate the delayed report.
+            DcpaTermination observed;
+            observed.addThreats(m_remote_decision_caches[j].decision.recovery_timestamp_us,
+                std::uint32_t{1} << j, budgets);
+            if (!m_input_storage->dcpa_tracks.clear(observed, m_params.vehicle_id, now_us, period))
+                return reject("hold_odometry", j);
+            trace.reason = "report_gap";
+            trace.peer = j;
         }
         return true;
     };
@@ -686,10 +764,10 @@ bool ManeuverSelectionWorker::recoveryCommand(
         out = m_recovery.input;
         return true;
     }
-    if (m_params.recovery_mode == RecoveryMode::NominalStep) {
+    if (usesNominalTarget(m_params.recovery_mode)) {
         const auto & target = nominal.candidates[m_params.vehicle_id][0].candidate_input;
         return m_recovery.stepTowardNominal(latch, target.a_lat_cmd, now_us, period,
-            m_params.predictor_params, m_params.gravity_mps2, certify, out);
+            m_params.predictor_params, m_params.gravity_mps2, certify, out, m_params.recovery_mode);
     }
     return m_recovery.propose(m_params.recovery_mode, own, course, latch, now_us,
                period, m_params.predictor_params, m_params.gravity_mps2, out)
@@ -710,7 +788,7 @@ bool ManeuverSelectionWorker::buildNominalIntentSet(
     auto & candidate_counts = nominal.counts;
     estimation::PredictInput ownship_input{};
     const bool own_available = m_has_latest_nominal && nominalPredictInput(
-        m_latest_nominal, now_us, m_params.v4_maximum_nominal_age_us, ownship_input);
+        m_latest_nominal, now_us, ownNominalAgeLimit(), ownship_input);
 
     const auto build_intent = [this](
                                   std::uint64_t source_timestamp_us,
@@ -743,7 +821,7 @@ bool ManeuverSelectionWorker::buildNominalIntentSet(
         ownship_input, m_latest_state, m_latest_covariance, candidate_sets[ownship_index][0]);
     if (own_ready) {
         candidate_counts[ownship_index] = 1;
-    } else if (m_params.recovery_mode != RecoveryMode::NominalStep || !m_recovery.stamp_us) {
+    } else if (!usesNominalTarget(m_params.recovery_mode) || !m_recovery.stamp_us) {
         return false;
     }
 
@@ -785,7 +863,7 @@ bool ManeuverSelectionWorker::buildNominalIntentSet(
         if (anchor == nullptr
             || anchor->source_timestamp_us > now_us
             || now_us - anchor->source_timestamp_us > m_params.maximum_belief_delay_us
-            || !m_receiver.executionStateAt(*anchor, now_us, current_state, current_covariance)
+            || !peerStateAt(aircraft_index, *anchor, now_us, current_state, current_covariance)
             || !build_intent(
                 now_us,
                 peer_input,
@@ -927,6 +1005,11 @@ bool ManeuverSelectionWorker::checkOwnshipReturn(
         const auto & cache = m_remote_decision_caches[j];
         const auto & peer = cache.decision;
         const auto * active = nominal.active_peer_intents[j];
+        // An execution report outside the normal window cannot count
+        // toward the release dwell, even when the nominal targets are valid.
+        if (m_params.recovery_report_gap_hold
+            && !CpaGuardReturn::fresh(now_us, peer.recovery_timestamp_us,
+                                     2 * m_params.trajectory_refresh_period_us)) return false;
         if (!cache.valid || !peer.coordination_qualified
             || peer.activation_requested != peer.command_execution_requested
             || peer.activation_requested != (active != nullptr)
@@ -1198,7 +1281,7 @@ void ManeuverSelectionWorker::updateActivationState(
         && nominalPredictInput(
             m_latest_nominal,
             now_us,
-            m_params.v4_maximum_nominal_age_us,
+            ownNominalAgeLimit(),
             nominal_input);
     decision.nominal_setpoint_timestamp_us = m_has_latest_nominal
         ? m_latest_nominal.timestamp_us : 0;
@@ -1218,6 +1301,7 @@ void ManeuverSelectionWorker::updateActivationState(
     decision.post_release_evaluation_timestamp_us = 0;
     decision.post_release_peer_confirmed = false;
 
+    for (auto & peer : m_input_storage->peers) peer.beginPass();
     NominalIntentSet nominal;
     ManeuverActivationSample sample;
     const bool sample_valid = buildActivationSample(now_us, sample, decision, nominal);
@@ -1262,7 +1346,21 @@ void ManeuverSelectionWorker::updateActivationState(
     CpaGuardCheck cpa{};
     decision.cpa_clear=false;
     decision.recovery_active = false;
-    decision.recovery_timestamp_us = now_us;
+    // A clock fault must never authorize a handoff or a fresh status report.
+    decision.recovery_timestamp_us = m_evaluation_clock_fault ? 0 : now_us;
+    if (m_stopped_stage_timing) {
+        const auto steady = StoppedStageTiming::now();
+        const auto wall = StoppedStageTiming::wallNow();
+        for (int j = 0; j < m_params.total_agent_count; ++j) {
+            if (j == m_params.vehicle_id || !m_remote_decision_caches[j].valid) continue;
+            const auto & peer = m_remote_decision_caches[j].decision;
+            const auto * state = latestPeerAnchor(j);
+            m_stopped_stage_timing->appendPeerClock({j, now_us, steady, wall,
+                m_latest_belief_timestamp_us, m_latest_belief_received_steady_ns,
+                peer.recovery_timestamp_us, peer.nominal_setpoint_timestamp_us,
+                peer.callback_steady_ns, peer.callback_wall_ns, state ? state->source_timestamp_us : 0});
+        }
+    }
     if (m_params.cpa_guard_return_enabled) {
         sample.cpa_guard=true;
         // Publish only a live diagnostic. This policy never votes to release
@@ -1365,7 +1463,7 @@ void ManeuverSelectionWorker::updateActivationState(
         }
         // Stage 1 can clear even when nominal guidance is unavailable.
         // Continue to monitor it until the existing handoff actually occurs.
-        decision.cpa_clear = requests == 0U && dcpaClear(now_us);
+        decision.cpa_clear = !m_evaluation_clock_fault && requests == 0U && dcpaClear(now_us);
         const bool return_clear = sample.valid && requests == 0U
             && checkOwnshipReturn(now_us, nominal, decision);
         sample.allow_deactivation = decision.cpa_clear && return_clear;
@@ -1476,6 +1574,7 @@ void ManeuverSelectionWorker::updateActivationState(
         const auto check = [&]() {
             if (m_params.recovery_mode == RecoveryMode::Disabled || status.just_activated)
                 return false;
+            if (m_evaluation_clock_fault) { trace.reason = "evaluation_clock"; return false; }
             if (!decision.cpa_clear) { trace.reason = "cpa_blocked"; return false; }
             if (!sample.valid) {
                 trace.reason = nominal.peer_error ? nominal.peer_error : "monitor_unavailable";
@@ -1489,7 +1588,7 @@ void ManeuverSelectionWorker::updateActivationState(
             // Incomplete return evidence never starts Recovery or advances
             // the handoff dwell. A continuing step may only recheck its
             // exact previous input, using the current frame and all peers.
-            if (hold_only && (!continuing || m_params.recovery_mode != RecoveryMode::NominalStep)) {
+            if (hold_only && (!continuing || !usesNominalTarget(m_params.recovery_mode))) {
                 trace.reason = "return_unavailable";
                 return false;
             }
@@ -1498,6 +1597,14 @@ void ManeuverSelectionWorker::updateActivationState(
                                    hold_only, trace);
         };
         const bool certified = check();
+        // Capture the worker's actual inputs. Recorder arrival order cannot
+        // tell which snapshot was available when this check ran.
+        if (trace.peer >= 0 && trace.peer < m_params.total_agent_count) {
+            const auto & cache = m_remote_decision_caches[trace.peer];
+            if (cache.valid) trace.peer_report_us = cache.decision.recovery_timestamp_us;
+            const auto * anchor = latestPeerAnchor(trace.peer);
+            if (anchor) trace.peer_state_us = anchor->source_timestamp_us;
+        }
         if (!certified) {
             if (continuing) {
                 trace.event = "fallback";
@@ -1506,8 +1613,8 @@ void ManeuverSelectionWorker::updateActivationState(
             m_recovery_reentry.reject(continuing);
         }
         if (certified) {
-            // recoveryCommand already checked the age and mode of every
-            // peer report. Reusing any of them cannot confirm re-entry.
+            // A gap hold is available only in continuous Recovery.
+            // Re-entry still requires new, current reports from every peer.
             auto oldest_report = now_us;
             for (int j = 0; j < m_params.total_agent_count; ++j) {
                 if (j == m_params.vehicle_id) continue;
@@ -1521,9 +1628,10 @@ void ManeuverSelectionWorker::updateActivationState(
             decision.ownship_input = recovered;
             if (hold_only) {
                 trace.event = "hold";
-                trace.reason = "return_unavailable";
+                if (!trace.reason) trace.reason = "return_unavailable";
             } else if (trace.reason) {
-                trace.event = "hold";
+                const bool held = continuing && recovered.a_lat_cmd == m_recovery.input.a_lat_cmd;
+                trace.event = held ? "hold" : "partial_step";
             }
             const auto evaluated_us = hold_only ? m_recovery.evaluated_us : now_us;
             m_recovery = {now_us, m_latest_state.phi, recovered, evaluated_us};

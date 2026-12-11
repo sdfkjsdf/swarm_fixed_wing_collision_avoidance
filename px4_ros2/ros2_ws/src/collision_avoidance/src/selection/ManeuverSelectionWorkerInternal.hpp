@@ -95,13 +95,16 @@ inline bool validParams(const ManeuverSelectionWorkerParams & params) noexcept
             && (params.dcpa_use_compensated_belief || params.joint_return_enabled
                 || params.dependency_return_enabled || params.cpa_guard_return_enabled
                 || params.execution_policy != ManeuverExecutionPolicy::AmacAdThreshold))
+        || (params.recovery_report_gap_hold
+            && (!usesNominalTarget(params.recovery_mode)
+                || !params.dcpa_use_odometry || !params.exhaustive_test_mode))
         || (params.recovery_mode != RecoveryMode::Disabled
             && (params.execution_policy != ManeuverExecutionPolicy::AmacAdThreshold
                 || params.joint_return_enabled || params.dependency_return_enabled
                 || params.cpa_guard_return_enabled || !params.evaluator_params.full_horizon_ad_enabled
                 || (params.recovery_mode != RecoveryMode::RollDamping
                     && params.recovery_mode != RecoveryMode::NearestAlignment
-                    && params.recovery_mode != RecoveryMode::NominalStep)))
+                    && !usesNominalTarget(params.recovery_mode))))
         || (params.joint_return_enabled + params.dependency_return_enabled
             + params.cpa_guard_return_enabled > 1)
         || (params.cpa_guard_return_enabled && !params.evaluator_params.full_horizon_ad_enabled)

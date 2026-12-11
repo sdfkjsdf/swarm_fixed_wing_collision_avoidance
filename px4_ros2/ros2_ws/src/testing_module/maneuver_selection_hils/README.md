@@ -167,6 +167,36 @@ PNG/CSV/JSON generation is the development default. MP4 rendering is disabled
 unless `GENERATE_VIDEO=true` is set, because long scenarios otherwise spend
 most of their post-processing time encoding frames.
 
+### Trajectory transport and common-time peer state
+
+With the seven-candidate interaction graph, each aircraft publishes the initial
+library of each 250 ms epoch on `/common/px4_N/trajectory_intent` as one
+`TrajectoryIntentBatch`. That same library stays fixed for distributed scoring.
+Intermediate 50 ms refreshes use `/common/px4_N/trajectory_intent/selected`
+and the smaller `TrajectoryIntent` message. A normal complete epoch therefore
+carries 7 + 1 + 1 + 1 + 1 trajectories. Local generation still keeps all seven
+candidates available. Each message includes its own state, covariance, source
+time and last published control. The single curve represents the selected
+candidate, or the continuous Recovery command during Recovery. Before the
+first selection the bootstrap candidate is level roll. If a selected curve
+cannot be constructed the sender retains the full batch as a fallback.
+
+Use matching builds on every peer. A single update never completes a missing
+library. The receiver checks candidate ID and input revision for live monitoring
+and keeps the original report times for freshness checks. The guidance tracker
+passes its compensated state to the live monitor for the same peer, epoch,
+source time and held command. Only the remaining interval is propagated.
+If no compatible tracker estimate is available, the execution model aligns
+the source independently. Within a decision the live prediction is shared by
+nominal return and Recovery. Frozen scoring uses the common transmitted data
+so local odometry cannot change the agreed library. Stage-1 odometry DCPA
+retains its independent measurement history.
+
+When stopped diagnostics are enabled, `[stop-peer-alignment]` reports the
+receiver, peer, tracker uses, independent evaluations and same-pass cache hits.
+Record both topics when auditing communication. The three-candidate and V4
+transport paths retain their original batch cadence.
+
 HILS validation publishes all seven lateral candidates per aircraft and
 evaluates all `7^5 = 16,807` combinations by default. Pair trajectory
 calculations are cached as ten aircraft pairs times `7 x 7 = 490` unique pair
@@ -292,20 +322,56 @@ previous Recovery input to hold.
 
 The command must pass the configured AD margin through the full horizon
 against nominal and reported active peer commands. The worker also checks
-next-tick DCPA for each affected pair. Stale peer reports, loss of clearance,
-or rejection of all eligible inputs restore the latched emergency command.
-Recovery may continue during the handoff dwell. If nominal guidance is
-already safe on the first clear tick, Recovery is skipped.
+next-tick DCPA for each affected pair. Loss of clearance or rejection of
+all eligible inputs restores the latched emergency command. Recovery may
+continue during the handoff dwell. If nominal guidance is already safe on
+the first clear tick, Recovery is skipped.
 
-During `nominal_step`, an incomplete return evaluation prevents both
-handoff and entry into Recovery. An aircraft already in Recovery may
-hold its exact previous input for up to two trajectory periods (100 ms)
-since the last complete evaluation. Each hold requires fresh peer reports,
-a valid current-command monitor, live CPA clearance and a new forecast
-against every peer. Holds never extend this deadline. The normal handoff
-still needs a continuous 250 ms of passing evaluations in the SITL profile.
-The local guidance log identifies holds and fallbacks with the decision
-timestamp, the last limiting check and the peer ID when applicable.
+**Late execution reports in nominal-step Recovery**
+
+The existing `amac_nominal_step_hybrid.yaml` profile retains its original
+behavior. A late report blocks a Recovery update. The individual handoff
+uses its existing mode and trajectory checks without a separate report-age
+gate. Both profiles log `peer_report_us` and `peer_state_us` alongside
+`stamp_us` for holds and fallbacks. A zero stamp means that the source time
+is unavailable. Compare each source time with the worker's decision time
+to distinguish missing, early and delayed data.
+
+For a separate HILS trial, select the installed
+`collision_avoidance/config/amac_report_gap_hybrid.yaml` on both hosts.
+It enables `amac_recovery_report_gap_hold` (default false). This option
+requires `nominal_step`, full-horizon AD, independent DCPA odometry and
+the exhaustive seven-roll test library.
+
+In this trial all peer execution reports must have a nonzero timestamp no later
+than the decision time and at most two refresh periods old (100 ms at
+20 Hz) to enter Recovery, change the input or advance the nominal handoff
+dwell. An incomplete evaluation resets that dwell. The hybrid profile
+requires 250 ms of consecutive passing evaluations for handoff.
+
+An aircraft already in Recovery can recheck its exact previous input for
+up to two periods after the last complete evaluation. Holding never renews
+this deadline. A missing local target requires fresh peer reports. The
+following additional case covers a single late peer report.
+
+- Its age must be over two and at most three periods (100–150 ms at 20 Hz).
+  The last qualified report must indicate nominal flight and its nominal
+  target must have been current at that instant. The local target is required.
+- A complete seven-roll batch from that peer must be at most three periods
+  old and carry the last published input. The worker checks full-horizon
+  AD against the nominal trajectory, that input and all seven alternatives.
+  The normal checks for every other peer remain in force.
+- The worker checks measured DCPA for the delayed pair even if that peer
+  did not trigger avoidance. Both odometry observations must postdate
+  the report and be at most one period old. The current command monitor,
+  episode DCPA and applicable next-step DCPA checks must also pass.
+
+A successful hold logs `event=hold reason=report_gap`. A missing timestamp,
+a future report, a delayed active peer, or insufficient evidence prevents
+this hold. A failed check during Recovery restores the emergency command.
+The extra period is a simulation hypothesis. Discrete alternatives cannot
+cover every possible future control input. This policy does not alter the
+default disabled Recovery mode.
 
 **Simulation clock**
 
@@ -327,8 +393,8 @@ Only worker-side traces can establish local cache contents at evaluation.
 Outside lockstep, an asynchronous selection result or coordination
 commit can require a decision between trajectory frames. The worker advances
 the Belief and covariance to its local decision time using published input
-history. Missing history prevents certification. Future or expired reports
-remain invalid. Peer timestamps cannot advance the local clock.
+history. Missing history prevents certification. Peer timestamps cannot advance
+the local clock. A late report cannot authorize a new command or handoff.
 
 After an actual Recovery abort, the first certified retry starts a confirmation
 interval. A later certified command may resume Recovery after at least one

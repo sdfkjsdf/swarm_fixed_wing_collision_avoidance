@@ -161,7 +161,7 @@ class Audit:
                 continue
             v = int(topic.split('/')[2].split('_')[-1])
             m = deserialize_message(data, types[topic])
-            if topic.endswith('/trajectory_intent'):
+            if topic.endswith(('/trajectory_intent', '/trajectory_intent/selected')):
                 for candidate in iter_candidate_intents(m):
                     key = (int(candidate.source_timestamp_us), int(candidate.candidate_id), int(candidate.candidate_input_revision))
                     self.intents[v][key] = candidate

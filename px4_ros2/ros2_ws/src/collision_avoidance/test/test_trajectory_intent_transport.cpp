@@ -279,3 +279,68 @@ TEST(TrajectoryIntentTransport, SevenCandidatesShareSourceSnapshotAndPreserveEve
         EXPECT_EQ(before_covariance, after_covariance);
     }
 }
+
+TEST(TrajectoryIntentTransport, FullThenFourCompactUpdatesAndNextFull)
+{
+    if (!rclcpp::ok()) { int argc = 0; rclcpp::init(argc, nullptr); }
+    auto node = std::make_shared<rclcpp::Node>("trajectory_refresh_test");
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(node);
+    const std::string topic = "/test/refresh";
+    std::array<int, 6> received{};
+    cc::TrajectoryIntentSubscription receiver(*node, topic,
+        [&](const ce::TrajectoryIntentPacket & p) {
+            const auto i = (p.source_timestamp_us - 1'000'000) / 50'000;
+            ASSERT_LT(i, received.size());
+            ++received[i];
+            EXPECT_EQ(p.selection_epoch, 4 + i / 5);
+            EXPECT_EQ(p.candidate_set_size, i % 5 ? 1 : 7);
+            EXPECT_EQ(p.initial_state[0], float(i));
+            EXPECT_EQ(p.initial_covariance[0], .125F);
+            EXPECT_EQ(p.source_execution_input[3], -2.F);
+            EXPECT_TRUE(p.source_execution_input_available);
+            if (i % 5) {
+                EXPECT_EQ(p.candidate_id, i);
+                EXPECT_EQ(p.candidate_input[3], float(i) + .25F);
+                EXPECT_EQ(p.candidate_input_revision, 100 + i);
+                EXPECT_EQ(p.compressed_mean.pos_t45.x, 50.F + i);
+            }
+        }, 6);
+    cc::TrajectoryIntentPublisher sender(*node, topic, 6);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    for (std::size_t i = 0; i < received.size(); ++i) {
+        cc::TrajectoryIntentPackets packets{};
+        for (std::size_t k = 0; k < packets.size(); ++k) {
+            auto & p = packets[k];
+            p.source_timestamp_us = 1'000'000 + 50'000*i;
+            p.selection_epoch = 4 + i/5;
+            p.candidate_id = k;
+            p.candidate_set_size = 7;
+            p.initial_state[0] = i;
+            p.initial_covariance[0] = .125F;
+            p.source_execution_input = {20.F, 100.F, 0.F, -2.F};
+            p.source_execution_input_available = true;
+        }
+        auto single = packets[i];
+        single.candidate_set_size = 1;
+        single.candidate_input[3] = float(i) + .25F;
+        single.candidate_input_revision = 100 + i;
+        single.compressed_mean.pos_t45.x = 50.F + i;
+        ASSERT_TRUE(sender.publishRefresh(packets, 7, single));
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const std::array<int, 6> expected{7,1,1,1,1,7};
+    while (received != expected && std::chrono::steady_clock::now() < deadline) {
+        executor.spin_some();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(received, expected);
+    rclcpp::SerializedMessage batch, single;
+    rclcpp::Serialization<collision_avoidance::msg::TrajectoryIntentBatch> batches;
+    rclcpp::Serialization<collision_avoidance::msg::TrajectoryIntent> singles;
+    collision_avoidance::msg::TrajectoryIntentBatch b;
+    collision_avoidance::msg::TrajectoryIntent s;
+    batches.serialize_message(&b, &batch);
+    singles.serialize_message(&s, &single);
+    EXPECT_LT(single.size(), batch.size());
+}

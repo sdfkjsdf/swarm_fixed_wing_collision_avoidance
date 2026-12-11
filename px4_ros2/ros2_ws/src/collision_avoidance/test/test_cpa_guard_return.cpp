@@ -175,6 +175,61 @@ TEST(RecoveryGuidance, NominalStepMovesTowardGuidanceAndObeysBankAndSlewLimits)
     EXPECT_NEAR(deg(out.a_lat_cmd), 25., 1.e-5);
 }
 
+TEST(RecoveryGuidance, FiveCandidatesTryNearestToNominalFirstInTheirOwnUnits)
+{
+    using Input = estimation::PredictInput;
+    const Input latch{20, 100, 0, 0};
+    const double g = 9.80665;
+    const double radians = std::acos(-1.) / 180.;
+    const float target = -6.F;
+    for (const auto mode : {RecoveryMode::ReachableBankFive, RecoveryMode::FullInputFive}) {
+        RecoveryGuidance control{};
+        Input out{};
+        int calls = 0;
+        const auto certify = [&](const Input & command) {
+            const double fraction = (5 - calls++) / 5.;
+            const double expected = mode == RecoveryMode::ReachableBankFive
+                ? g * std::tan(-3. * radians * fraction) : target * fraction;
+            EXPECT_NEAR(command.a_lat_cmd, expected, 1.e-6);
+            EXPECT_EQ(command.V_cmd, latch.V_cmd);
+            EXPECT_EQ(command.h_cmd, latch.h_cmd);
+            EXPECT_EQ(command.h_dot_cmd, latch.h_dot_cmd);
+            return calls == 3;
+        };
+        ASSERT_TRUE(control.stepTowardNominal(latch, target, 100'000, 50'000,
+            {}, g, certify, out, mode));
+        EXPECT_EQ(calls, 3);
+        EXPECT_NEAR(out.a_lat_cmd, mode == RecoveryMode::ReachableBankFive
+            ? g * std::tan(-1.8 * radians) : target * .6, 1.e-6);
+    }
+}
+
+TEST(RecoveryGuidance, BothGridsRecertifyHoldAndSkipDuplicateInputs)
+{
+    using Input = estimation::PredictInput;
+    const Input latch{20, 100, 0, -3};
+    const Input prior{20, 100, 0, 2};
+    for (const auto mode : {RecoveryMode::ReachableBankFive, RecoveryMode::FullInputFive}) {
+        const RecoveryGuidance control{100'000, 0.F, prior};
+        Input out{};
+        int calls = 0;
+        const auto hold = [&](const Input & command) {
+            ++calls;
+            return command.a_lat_cmd == prior.a_lat_cmd;
+        };
+        ASSERT_TRUE(control.stepTowardNominal(latch, 6, 150'000, 50'000, {}, 9.81, hold, out, mode));
+        EXPECT_EQ(calls, 6);
+        EXPECT_FLOAT_EQ(out.a_lat_cmd, prior.a_lat_cmd);
+        const auto reject = [&](const Input &) { ++calls; return false; };
+        calls = 0;
+        EXPECT_FALSE(control.stepTowardNominal(latch, 2, 150'000, 50'000, {}, 9.81, reject, out, mode));
+        EXPECT_EQ(calls, 1);
+        calls = 0;
+        EXPECT_FALSE(control.stepTowardNominal(latch, 6, 100'000, 50'000, {}, 9.81, reject, out, mode));
+        EXPECT_EQ(calls, 1);
+    }
+}
+
 TEST(RecoveryGuidance, StartsAtTheActuatorLimitWhenTurnTableRoundsUp)
 {
     using Input = estimation::PredictInput;

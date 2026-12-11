@@ -204,3 +204,29 @@ TEST(RemoteTrajectoryWorker, ThreadedFifoBackpressureAndRestart)
     worker.writeStoppedStatistics(stopped);
     EXPECT_NE(stopped.str().find("[stop-remote-worker],0,560,0,80,"), std::string::npos);
 }
+
+TEST(RemoteTrajectoryWorker, LiveCommandCannotCompleteOrReplaceAnEpochLibrary)
+{
+    cs::RemoteTrajectoryWorker worker(0, 2, 7, {}, {});
+    const auto set = packets();
+    auto live = packets(1'050'000)[6];
+    live.candidate_set_size = 1;
+    for (int i = 0; i < 6; ++i) ASSERT_TRUE(worker.push(1, set[i]));
+    ASSERT_TRUE(worker.push(1, live));
+    ASSERT_TRUE(worker.processAvailableForTest());
+    ASSERT_EQ(worker.readyCount(), 1U);
+    ASSERT_EQ(worker.readyResult()->count, 1U);
+    EXPECT_EQ(worker.readyResult()->candidates[0].candidate_id, 6);
+    EXPECT_EQ(worker.readyResult()->source_timestamp_us, 1'050'000U);
+    worker.releaseResult();
+    ASSERT_TRUE(worker.push(1, set[6]));
+    ASSERT_TRUE(worker.processAvailableForTest());
+    ASSERT_EQ(worker.readyCount(), 1U);
+    EXPECT_EQ(worker.readyResult()->count, 7U);
+    EXPECT_EQ(worker.readyResult()->source_timestamp_us, 1'000'000U);
+    worker.releaseResult();
+    live.candidate_input_revision ^= 1;
+    ASSERT_TRUE(worker.push(1, live));
+    ASSERT_TRUE(worker.processAvailableForTest());
+    EXPECT_EQ(worker.readyCount(), 0U);
+}

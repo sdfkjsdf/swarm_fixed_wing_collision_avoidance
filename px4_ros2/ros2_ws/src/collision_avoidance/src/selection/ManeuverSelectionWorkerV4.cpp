@@ -249,7 +249,7 @@ void ManeuverSelectionWorker::evaluateV4(
         nominal_value_valid,
         decision.v4_nominal_timestamp_us,
         now_us,
-        m_params.v4_maximum_nominal_age_us,
+        ownNominalAgeLimit(),
         decision.v4_nominal_age_us);
     decision.v4_nominal_available =
         decision.v4_nominal_snapshot_status == V4SnapshotStatus::Valid;

@@ -122,6 +122,12 @@ void ManeuverSelectionWorker::stopAndWriteStageTiming(std::ostream & out)
             << m_selection_submitted.load() << ',' << m_selection_completed.load() << ','
             << m_selection_busy.load() << ',' << m_selection_expired.load() << '\n';
         m_remote_trajectory_worker.writeStoppedStatistics(out);
+        for (int j = 0; j < m_params.total_agent_count; ++j) {
+            if (j == m_params.vehicle_id) continue;
+            const auto & peer = m_input_storage->peers[j];
+            out << "[stop-peer-alignment]," << m_params.vehicle_id << ',' << j << ','
+                << peer.shared << ',' << peer.independent << ',' << peer.hits << '\n';
+        }
         if (m_cpa_records) {
             out << "[stop-cpa-count]," << m_cpa_records->size << ',' << m_cpa_records->dropped << '\n';
             for (std::size_t i=0; i<m_cpa_records->size; ++i) {
@@ -168,6 +174,15 @@ bool ManeuverSelectionWorker::pushOwnshipBelief(
         return false;
     }
     return true;
+}
+
+bool ManeuverSelectionWorker::pushPeerState(const formation::AlignedPeerState & sample) noexcept
+{
+    if (sample.vehicle_id < 0 || sample.vehicle_id >= m_params.total_agent_count
+        || sample.vehicle_id == m_params.vehicle_id) return false;
+    if (m_input_storage->peer_states.try_push(sample)) return true;
+    ++m_dropped_inputs;
+    return false;
 }
 
 bool ManeuverSelectionWorker::pushDcpaOdometry(const DcpaOdometrySample & sample) noexcept
@@ -358,6 +373,12 @@ bool ManeuverSelectionWorker::processPending(
     if (measure) pipeline.start_ns = StoppedStageTiming::now();
     bool consumed_input = false;
     if (run_selection_inline) m_evaluation_worker.processOneForTest();
+    auto & peer_states = m_input_storage->peer_states;
+    const auto pending_states = peer_states.sizeForConsumer();
+    for (std::size_t i = 0; i < pending_states; ++i) {
+        const auto state = *peer_states.try_pop();
+        m_input_storage->peers[state.vehicle_id].observe(state);
+    }
     if (m_params.dcpa_use_odometry) {
         auto & storage = *m_input_storage;
         const auto count = storage.odometry.sizeForConsumer();
@@ -368,7 +389,10 @@ bool ManeuverSelectionWorker::processPending(
             storage.dcpa_tracks = {};
         }
     }
+    const auto clock = m_params.evaluation_clock ? m_params.evaluation_clock() : EvaluationTime{};
+    const auto frame = controlFrame(clock.reference_us);
     bool accepted_belief = false;
+    bool received_frame_target = false;
     const auto input_count = m_input_storage->inbox.drainTo(m_input_storage->batch);
     for (std::size_t index = 0; index < input_count; ++index) {
         const auto * input = &m_input_storage->batch[index];
@@ -376,6 +400,13 @@ bool ManeuverSelectionWorker::processPending(
         if (measure) ++pipeline.input_count;
         if (input->kind == InputKind::OwnshipBelief) {
             const auto begin = measure ? StoppedStageTiming::now() : 0;
+            if (m_params.evaluation_clock) {
+                auto & history = m_input_storage->beliefs;
+                history[m_input_storage->belief_head] = {input->belief, input->arrival, input->belief_enqueue_ns};
+                m_input_storage->belief_head = (m_input_storage->belief_head + 1) % history.size();
+                if (measure) ++pipeline.belief_count;
+                continue;
+            }
             const bool newer_belief = !m_has_latest_belief
                 || input->belief.timestamp_us > m_latest_belief_timestamp_us;
             const bool accepted = acceptOwnshipBelief(input->belief);
@@ -394,7 +425,9 @@ bool ManeuverSelectionWorker::processPending(
         } else if (input->kind == InputKind::Airspeed) {
             acceptAirspeed(input->airspeed);
         } else if (input->kind == InputKind::NominalSetpoint) {
-            acceptNominalSetpoint(input->nominal);
+            const bool first = !m_has_latest_nominal || m_latest_nominal.timestamp_us != frame;
+            if (acceptNominalSetpoint(input->nominal) && first && frame
+                && input->nominal.timestamp_us == frame) received_frame_target = true;
         } else if (input->kind == InputKind::PublishedSetpoint) {
             acceptPublishedSetpoint(input->published);
         } else if (input->kind == InputKind::DependencyVote) {
@@ -425,6 +458,28 @@ bool ManeuverSelectionWorker::processPending(
         }
     }
 
+    if (m_params.evaluation_clock && frame && frame >= m_last_processing_timestamp_us) {
+        auto & history = m_input_storage->beliefs;
+        // Scan newest arrival first. An out-of-order or ineligible measurement
+        // cannot displace a newer already accepted Belief.
+        for (std::size_t i = 1; i <= history.size(); ++i) {
+            const auto & entry = history[(m_input_storage->belief_head + history.size() - i) % history.size()];
+            const auto stamp = entry.belief.timestamp_us;
+            if (!stamp || stamp <= m_latest_belief_timestamp_us || stamp > frame) continue;
+            const auto begin = measure ? StoppedStageTiming::now() : 0;
+            const bool accepted = acceptOwnshipBelief(entry.belief);
+            if (measure) {
+                const auto end = StoppedStageTiming::now();
+                pipeline.belief_processing_ns += end - begin;
+                m_stopped_stage_timing->appendBelief({stamp, entry.belief.timestamp_sample_us,
+                    entry.arrival, entry.enqueue_ns, begin, end, accepted});
+            }
+            if (!accepted) continue;
+            m_latest_belief_received_steady_ns = entry.enqueue_ns;
+            accepted_belief = true;
+            break;
+        }
+    }
     if (measure) pipeline.drain_end_ns = StoppedStageTiming::now();
 
     if (m_published_input_history_lost.exchange(false, std::memory_order_acq_rel)) {
@@ -433,6 +488,8 @@ bool ManeuverSelectionWorker::processPending(
         m_nominal_published_us = 0;
         m_published_input_head = 0;
         m_published_input_count = 0;
+        m_input_storage->beliefs = {};
+        m_latest_belief_timestamp_us = 0;
         m_has_latest_belief = false;
         m_has_latest_state = false;
     }
@@ -444,13 +501,35 @@ bool ManeuverSelectionWorker::processPending(
         }
         return consumed_input;
     };
+    const auto reject_frame = [&]() {
+        m_has_latest_state = false;
+        if (!m_params.evaluation_clock || m_evaluation_clock_fault) return finish_without_frame();
+        m_evaluation_clock_fault = true;
+        if (m_stopped_stage_timing)
+            m_stopped_stage_timing->appendClock({frame, clock.reference_us, 0, 0,
+                clock.wall_us, clock.uncertainty_us, true, false});
+        if (!m_has_selected_combination) return finish_without_frame();
+        ManeuverSelectionWorkerOutput fault;
+        fault.generated_timestamp_us = m_last_processing_timestamp_us;
+        fault.selection_epoch = m_selection_epoch;
+        updateActivationState(m_last_processing_timestamp_us, true, fault);
+        if (!fault.has_decision) return finish_without_frame();
+        fault.decision.command_execution_requested = m_activation_enabled.load(std::memory_order_acquire)
+            && maneuverCommandExecutionRequested(m_params.execution_policy, fault.decision);
+        m_latest_selection_decision.command_execution_requested = fault.decision.command_execution_requested;
+        const bool sent = publishOutput(fault);
+        if (!sent) m_evaluation_clock_fault = false;  // retry the invalidation on the next pass
+        return sent;
+    };
+    if (m_params.evaluation_clock && (!frame || frame < m_last_processing_timestamp_us))
+        return reject_frame();
     if (!m_has_latest_belief) {
-        return finish_without_frame();
+        return reject_frame();
     }
     // In SITL, consume incoming packets immediately but evaluate at most
     // once per local sensor instant. A result arriving between sensor ticks
     // is handled on the next observation, without replaying a stale frame.
-    if (m_params.sitl_lockstep && m_latest_belief_timestamp_us <= m_last_processing_timestamp_us) {
+    if (!m_params.evaluation_clock && m_params.sitl_lockstep && m_latest_belief_timestamp_us <= m_last_processing_timestamp_us) {
         return finish_without_frame();
     }
 
@@ -463,20 +542,27 @@ bool ManeuverSelectionWorker::processPending(
     if (elapsed_us > m_params.maximum_belief_delay_us
         || elapsed_us > std::numeric_limits<std::uint64_t>::max()
             - m_latest_belief_timestamp_us) {
-        m_has_latest_state = false;
-        return finish_without_frame();
+        return reject_frame();
     }
     // In lockstep, advancing by host elapsed time creates different clocks
     // on the five workers when Gazebo pauses or runs below real time.
     // Retain the wall-time outage check above. Only a local observation
     // advances the scheduling clock, including during asynchronous commits.
-    const std::uint64_t due_time_us = std::max(m_last_processing_timestamp_us,
+    const std::uint64_t due_time_us = m_params.evaluation_clock ? frame : std::max(m_last_processing_timestamp_us,
         m_latest_belief_timestamp_us + (m_params.sitl_lockstep ? 0 : elapsed_us));
     if (due_time_us - m_latest_belief_sample_timestamp_us
         > m_params.maximum_belief_delay_us) {
-        m_has_latest_state = false;
-        return finish_without_frame();
+        return reject_frame();
     }
+    // Both local producers use the same frame. Give the local guidance calculation
+    // the first half of the existing period; a missing target never gates a peer
+    // or prevents the independent emergency assessment at the cutoff.
+    if (m_params.evaluation_clock && frame > m_last_processing_timestamp_us
+        && m_activation_enabled.load(std::memory_order_acquire)
+        && (!m_has_latest_nominal || m_latest_nominal.timestamp_us != frame)
+        && clock.reference_us - frame < control_period_us / 2)
+        return finish_without_frame();
+    const bool retry_nominal = received_frame_target && frame == m_last_processing_timestamp_us;
     // A new belief inside an unresolved release window lets the owner
     // re-evaluate both safety and consent before the next periodic refresh.
     // Do not poll between beliefs or advance the trajectory scheduler.
@@ -487,13 +573,17 @@ bool ManeuverSelectionWorker::processPending(
         || due_time_us >= m_next_trajectory_refresh_timestamp_us
         || (!m_epoch_evaluated && due_time_us >= m_epoch_generation_timestamp_us
             && due_time_us - m_epoch_generation_timestamp_us >= m_params.coordination_delay_us);
-    const bool frame_ready = frame_due && prepareStateAt(due_time_us);
+    const bool pending_event = retry_nominal || (consumed_input && m_pending_proposal.valid
+        && !m_pending_proposal.resolved) || m_evaluation_worker.readyResult();
+    if (m_params.evaluation_clock && (frame_due || pending_event || m_evaluation_clock_fault)) {
+        if (!prepareStateAt(due_time_us)) return reject_frame();
+        m_evaluation_clock_fault = false;
+    }
+    const bool frame_ready = frame_due && (m_params.evaluation_clock || prepareStateAt(due_time_us));
     // Peer agreement is an input event, not a new prediction frame. It may use
     // the existing valid state/trajectory at their unchanged source times;
     // do not make it wait for history needed only to advance the next frame.
-    if (!frame_ready && !(((consumed_input && m_pending_proposal.valid
-            && !m_pending_proposal.resolved) || m_evaluation_worker.readyResult())
-            && m_has_latest_state
+    if (!frame_ready && !(pending_event && m_has_latest_state
             && m_latest_state_timestamp_us >= m_last_processing_timestamp_us)) {
         return finish_without_frame();
     }
@@ -520,10 +610,14 @@ bool ManeuverSelectionWorker::processPending(
         const std::uint64_t common_evaluation_timestamp_us =
             m_epoch_generation_timestamp_us
             + m_params.coordination_delay_us;
-        submitSelectionEvaluation(common_evaluation_timestamp_us, output);
-        if (run_selection_inline) {
-            m_evaluation_worker.processOneForTest();
-            selection_completed |= consumeSelectionEvaluation(due_time_us, output);
+        // All participants certify the frozen library at the same epoch boundary.
+        // An overdue job cannot mix this frame's state with a past evaluation time.
+        if (!m_params.evaluation_clock || common_evaluation_timestamp_us == now_us) {
+            submitSelectionEvaluation(common_evaluation_timestamp_us, output);
+            if (run_selection_inline) {
+                m_evaluation_worker.processOneForTest();
+                selection_completed |= consumeSelectionEvaluation(due_time_us, output);
+            }
         }
         m_epoch_evaluated = true;
     }
@@ -604,7 +698,7 @@ bool ManeuverSelectionWorker::processPending(
     const bool coordination_committed = finalizePendingCoordination(output);
     const bool retry_return = recheck_return && frame_ready;
     if ((selection_due || selection_completed || trajectory_refreshed || coordination_committed
-         || retry_return)
+         || retry_return || retry_nominal)
         && m_has_selected_combination) {
         // AMAC peers need the latest nominal command and execution mode
         // for individual return checks. Publish these at the 20 Hz trajectory
@@ -624,6 +718,9 @@ bool ManeuverSelectionWorker::processPending(
             m_last_processing_timestamp_us = activation_us;
             output.generated_timestamp_us = activation_us;
         }
+        if (m_stopped_stage_timing && m_params.evaluation_clock)
+            m_stopped_stage_timing->appendClock({frame, clock.reference_us, activation_us,
+                m_latest_state_timestamp_us, clock.wall_us, clock.uncertainty_us, false, false});
         updateActivationState(activation_us, true, output);
         if (measure) {
             const auto end = StoppedStageTiming::now();
@@ -638,6 +735,28 @@ bool ManeuverSelectionWorker::processPending(
                 m_params.execution_policy, output.decision);
         m_latest_selection_decision.command_execution_requested =
             output.decision.command_execution_requested;
+    }
+    if (output.intent_packet_count == kExhaustiveCandidatesPerAircraft
+        && output.intent_packets[0].candidate_set_kind == estimation::CandidateSetKind::LegacyRoll
+        && m_params.interaction_graph_params.enabled) {
+        // Before the first commit m_current_best_id is the bootstrap level roll.
+        const auto & decision = output.has_decision ? output.decision : m_latest_selection_decision;
+        const auto chosen = decision.ownship_candidate_valid
+            ? decision.ownship_candidate_id : m_current_best_id;
+        for (const auto & candidate : output.intent_packets) {
+            if (candidate.candidate_id != chosen) continue;
+            auto packet = candidate;
+            // Recovery announces a continuous command, not the latched emergency roll.
+            if (decision.recovery_active) {
+                if (!m_sender.buildForCandidateInput(now_us, chosen, decision.ownship_input,
+                        m_latest_state, m_latest_covariance, packet, m_selection_epoch)) break;
+                packet.source_execution_input = candidate.source_execution_input;
+                packet.source_execution_input_available = candidate.source_execution_input_available;
+            }
+            packet.candidate_set_size = 1;
+            output.selected_refresh = packet;
+            break;
+        }
     }
     bool output_queued = false;
     if (output.intent_packet_count > 0 || output.has_decision) {
@@ -871,6 +990,16 @@ bool ManeuverSelectionWorker::acceptRemoteCandidateSet(
         return false;
     }
     const auto index = static_cast<std::size_t>(remote_vehicle_id);
+    if (completed.count == 1
+        && completed.candidate_set_kind == estimation::CandidateSetKind::LegacyRoll) {
+        auto & live = m_live_peer_intents[index];
+        if (!m_params.exhaustive_test_mode || !completed.source_timestamp_us
+            || (live.valid && (completed.selection_epoch < live.intent.selection_epoch
+                || completed.source_timestamp_us <= live.intent.source_timestamp_us))) return false;
+        live.intent = completed.candidates[0];
+        live.valid = true;
+        return true;
+    }
     RemoteCandidateCache & remote_cache = m_remote_caches[index];
     const bool current_complete = remote_cache.count > 0
         && remote_cache.count == remote_cache.expected_count;

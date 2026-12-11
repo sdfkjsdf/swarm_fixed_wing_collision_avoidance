@@ -3,11 +3,20 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <collision_avoidance/estimation/trajectory_prediction/PredictTypes.hpp>
 
 namespace collision_avoidance::selection
 {
-enum class RecoveryMode : std::uint8_t { Disabled, RollDamping, NearestAlignment, NominalStep };
+enum class RecoveryMode : std::uint8_t {
+    Disabled, RollDamping, NearestAlignment, NominalStep, ReachableBankFive, FullInputFive
+};
+
+constexpr bool usesNominalTarget(RecoveryMode mode) noexcept
+{
+    return mode == RecoveryMode::NominalStep || mode == RecoveryMode::ReachableBankFive
+        || mode == RecoveryMode::FullInputFive;
+}
 
 // An aborted recovery must earn re-entry with a new round of peer
 // execution reports. First entry, emergency fallback and normal release
@@ -74,9 +83,9 @@ struct RecoveryGuidance
     bool stepTowardNominal(const Input & latch, float nominal_acceleration,
                            std::uint64_t now, std::uint64_t period,
                            const estimation::PredictParams & limits, double gravity,
-                           Certify && certify, Input & out) const
+                           Certify && certify, Input & out, RecoveryMode mode = RecoveryMode::NominalStep) const
     {
-        if (!now || !period || now < stamp_us || !std::isfinite(nominal_acceleration)
+        if (!usesNominalTarget(mode) || !now || !period || now < stamp_us || !std::isfinite(nominal_acceleration)
             || !std::isfinite(latch.a_lat_cmd) || !std::isfinite(gravity) || gravity <= 0.
             || !std::isfinite(limits.phi_setpoint_rate_max) || limits.phi_setpoint_rate_max <= 0.F
             || !std::isfinite(limits.a_lat_max) || limits.a_lat_max <= 0.F) return false;
@@ -91,16 +100,29 @@ struct RecoveryGuidance
         const double bank = std::atan2(prior, gravity);
         const double target = std::clamp(std::atan2(double(nominal_acceleration), gravity),
                                          -max_bank, max_bank);
+        const double reachable_bank = std::clamp(target, bank - slew, bank + slew);
+        const double limit = limits.a_lat_max;
+        const double target_input = std::clamp(double(nominal_acceleration), -limit, limit);
+        const int parts = mode == RecoveryMode::NominalStep ? 1 : 5;
         Input step = latch;
-        const double accel = gravity * std::tan(std::clamp(target, bank - slew, bank + slew));
-        step.a_lat_cmd = static_cast<float>(std::clamp(accel, -double(limits.a_lat_max),
-                                                      double(limits.a_lat_max)));
-        if (certify(step)) {
-            out = step;
-            return true;
+        float last_checked = std::numeric_limits<float>::quiet_NaN();
+        for (int i = parts; i > 0; --i) {
+            const double fraction = static_cast<double>(i) / parts;
+            // A full-input candidate is the requested setpoint. The trajectory
+            // predictor models its roll setpoint slew and the aircraft response.
+            const double accel = mode == RecoveryMode::FullInputFive
+                ? (elapsed ? prior + fraction * (target_input - prior) : prior)
+                : gravity * std::tan((i == parts ? reachable_bank : bank + fraction * (reachable_bank - bank)));
+            step.a_lat_cmd = static_cast<float>(std::clamp(accel, -limit, limit));
+            if (step.a_lat_cmd == last_checked) continue;
+            last_checked = step.a_lat_cmd;
+            if (certify(step)) {
+                out = step;
+                return true;
+            }
         }
         // Never bring back a command from a different longitudinal setpoint.
-        if (!stamp_us || step.a_lat_cmd == input.a_lat_cmd || !sameLongitudinal(latch)
+        if (!stamp_us || last_checked == input.a_lat_cmd || !sameLongitudinal(latch)
             || !certify(input)) return false;
         out = input;
         return true;

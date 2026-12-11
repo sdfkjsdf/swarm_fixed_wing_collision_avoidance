@@ -1,7 +1,7 @@
 """Offline candidate views for historical single-intent and atomic-batch bags.
 
-No live compatibility publisher/subscriber: new nodes use only the batch schema.
-The historical TrajectoryIntent ROS schema remains for reading earlier bags.
+Full libraries and compact selected updates use separate topics. The latter
+reuse the historical single-intent schema.
 """
 from types import SimpleNamespace
 

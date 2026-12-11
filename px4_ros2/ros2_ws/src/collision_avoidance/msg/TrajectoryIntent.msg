@@ -1,5 +1,5 @@
-# Historical per-candidate schema: retained to deserialize recorded rosbags.
-# Live /common/px4_N/trajectory_intent uses TrajectoryIntentBatch instead.
+# Compact single-trajectory refresh on /common/px4_N/trajectory_intent/selected.
+# The complete epoch library uses TrajectoryIntentBatch on the parent topic.
 uint64 source_timestamp_us
 uint64 selection_epoch
 uint8 candidate_id

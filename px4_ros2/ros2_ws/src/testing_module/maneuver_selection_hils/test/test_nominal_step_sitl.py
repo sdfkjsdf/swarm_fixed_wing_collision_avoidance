@@ -17,7 +17,12 @@ def test_lockstep_profile_preserves_odometry_release_policy():
     assert parameters("amac_nominal_step_sitl.yaml") == expected
     hybrid = HILS.parents[1] / "collision_avoidance/config/amac_nominal_step_hybrid.yaml"
     expected["amac_sitl_lockstep"] = False
+    expected["amac_evaluation_clock"] = "synchronized"
     assert yaml.safe_load(hybrid.read_text())["/**"]["ros__parameters"] == expected
+    trial = hybrid.with_name("amac_report_gap_hybrid.yaml")
+    assert yaml.safe_load(trial.read_text())["/**"]["ros__parameters"] == {
+        **expected, "amac_recovery_report_gap_hold": True,
+    }
 
 
 def test_first_recorder_receipt_counts_once_per_epoch(monkeypatch):

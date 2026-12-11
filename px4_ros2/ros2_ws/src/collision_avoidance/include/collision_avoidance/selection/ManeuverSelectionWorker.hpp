@@ -6,7 +6,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <collision_avoidance/selection/EvaluationClock.hpp>
 #include <optional>
 #include <thread>
 
@@ -14,6 +16,7 @@
 #include <collision_avoidance/common/OrderedSpscInbox.hpp>
 #include <collision_avoidance/estimation/trajectory_prediction/TrajectoryIntent.hpp>
 #include <collision_avoidance/formation/FormationDiscrimination.hpp>
+#include <collision_avoidance/selection/PeerExecutionState.hpp>
 #include <collision_avoidance/selection/HeuristicCandidateSelector.hpp>
 #include <collision_avoidance/selection/InteractionGraph.hpp>
 #include <collision_avoidance/selection/ManeuverEvaluationWorker.hpp>
@@ -94,7 +97,7 @@ struct ManeuverSelectionWorkerParams
     ManeuverCombinationEvaluatorParams evaluator_params{};
     double ground_speed_command_mps{20.0};
     double gravity_mps2{9.80665};
-    std::uint64_t trajectory_refresh_period_us{50'000};
+    std::uint64_t trajectory_refresh_period_us{control_period_us};
     std::uint64_t candidate_refresh_period_us{250'000};
     std::uint64_t coordination_delay_us{250'000};
     std::uint64_t maximum_belief_delay_us{1'000'000};
@@ -106,12 +109,15 @@ struct ManeuverSelectionWorkerParams
     double release_margin_m{0.0};
     std::uint64_t release_dwell_us{0};
     RecoveryMode recovery_mode{RecoveryMode::Disabled};
+    bool recovery_report_gap_hold{false};  // Experimental seven-roll HILS policy.
     // Keep the original raw-sample freshness gate unless the compensated
     // fusion-horizon experiment is explicitly enabled.
     bool dcpa_use_compensated_belief{false};
     bool dcpa_use_odometry{false};
     // Only for local lockstep PX4 instances sharing one Gazebo clock.
     bool sitl_lockstep{false};
+    // The production guidance and safety loops share this DDS-domain reference.
+    std::function<EvaluationTime()> evaluation_clock{};
     bool joint_return_enabled{false};
     bool dependency_return_enabled{false};
     bool cpa_guard_return_enabled{false};
@@ -380,6 +386,8 @@ struct ManeuverSelectionDecision
    same-epoch cross-check before any tuple is committed. */
 struct ManeuverSelectionPeerDecision
 {
+    // Local callback observations only. Never sent or used for control.
+    std::uint64_t callback_steady_ns{}, callback_wall_ns{};
     bool recovery_active{false};
     std::uint64_t recovery_timestamp_us{};
     estimation::PredictInput recovery_input{};
@@ -544,6 +552,8 @@ struct RecoveryTrace
     const char * event{};
     const char * reason{};
     int peer{-1};
+    std::uint64_t peer_report_us{};
+    std::uint64_t peer_state_us{};
 };
 
 struct ManeuverSelectionWorkerOutput
@@ -554,6 +564,9 @@ struct ManeuverSelectionWorkerOutput
         estimation::TrajectoryIntentPacket,
         kExhaustiveCandidatesPerAircraft> intent_packets{};
     std::size_t intent_packet_count{0};
+    // The local library stays complete. Transport sends this compact update
+    // between library publications, after the current activation decision.
+    std::optional<estimation::TrajectoryIntentPacket> selected_refresh{};
     ManeuverSelectionDecision decision{};
     bool has_decision{false};
     ReturnReport return_report{};
@@ -592,6 +605,7 @@ public:
     bool pushOwnshipBelief(
         const ManeuverSelectionBeliefSnapshot & snapshot,
         const BeliefArrivalTiming & arrival = {}) noexcept;
+    bool pushPeerState(const formation::AlignedPeerState & sample) noexcept;
     bool pushDcpaOdometry(const DcpaOdometrySample & sample) noexcept;
     bool pushAirspeed(
         const ManeuverSelectionAirspeedSnapshot & snapshot) noexcept;
@@ -665,9 +679,19 @@ private:
         common::SpscQueue<DcpaOdometrySample, 128> odometry{};
         std::atomic<bool> odometry_lost{false};
         DcpaOdometry dcpa_tracks{};
+        common::SpscQueue<formation::AlignedPeerState, 128> peer_states{};
+        std::array<PeerExecutionState, kMaximumSelectionAircraft> peers{};
         common::OrderedSpscInbox<WorkerInput, kMaximumSelectionAircraft,
             kSelectionWorkerInputCapacity> inbox{};
         std::array<WorkerInput, kSelectionWorkerInputCapacity> batch{};
+        // Source stamps may arrive ahead of the current control-frame boundary.
+        struct TimedBelief {
+            ManeuverSelectionBeliefSnapshot belief{};
+            BeliefArrivalTiming arrival{};
+            std::uint64_t enqueue_ns{};
+        };
+        std::array<TimedBelief, 64> beliefs{};
+        std::size_t belief_head{};
     };
 
     using RemoteCandidateCache = RemoteTrajectoryCandidateSet;
@@ -729,6 +753,10 @@ private:
         std::optional<std::uint64_t> belief_elapsed_us = std::nullopt,
         bool run_selection_inline = false);
     bool prepareStateAt(std::uint64_t timestamp_us);
+    std::uint64_t ownNominalAgeLimit() const noexcept
+    {
+        return m_params.evaluation_clock ? 0 : m_params.v4_maximum_nominal_age_us;
+    }
     bool acceptOwnshipBelief(const ManeuverSelectionBeliefSnapshot & snapshot);
     bool acceptPublishedSetpoint(
         const ManeuverSelectionPublishedSetpointSnapshot & snapshot);
@@ -860,6 +888,9 @@ private:
         const ManeuverActivationStatus &active, const ManeuverActivationSample &sample,
         NominalIntentSet &nominal, bool new_request);
     const estimation::ReceivedTrajectoryIntent * latestPeerAnchor(std::size_t id) const;
+    bool peerStateAt(std::size_t id, const estimation::ReceivedTrajectoryIntent & source,
+        std::uint64_t now, estimation::PredictState & state,
+        estimation::PredictStateCovariance & covariance) const;
     bool dcpaClear(std::uint64_t now_us) const;
     bool recoveryCommand(std::uint64_t now_us, const NominalIntentSet & nominal,
                          const estimation::PredictInput & latch, estimation::PredictInput & out,
@@ -906,6 +937,7 @@ private:
 
     // Algorithm configuration and stateless evaluators.
     ManeuverSelectionWorkerParams m_params;
+    bool m_evaluation_clock_fault{false};
     estimation::TrajectoryPredict m_predictor;
     estimation::ManeuverCandidateTable m_candidate_table;
     estimation::TrajectoryIntentSender m_sender;
@@ -1067,6 +1099,8 @@ private:
     // 4 Hz coordination race without duplicating another full trajectory set.
     std::array<RemoteSelectedIntentCache, kMaximumSelectionAircraft>
         m_remote_selected_caches{};
+    // The live stream cannot fill, replace or certify an epoch library.
+    std::array<RemoteSelectedIntentCache, kMaximumSelectionAircraft> m_live_peer_intents{};
     std::array<RemoteDecisionCache, kMaximumSelectionAircraft>
         m_remote_decision_caches{};
     PendingSelectionProposal m_pending_proposal{};

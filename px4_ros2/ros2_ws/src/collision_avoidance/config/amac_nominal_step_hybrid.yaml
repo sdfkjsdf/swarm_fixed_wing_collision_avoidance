@@ -12,4 +12,5 @@
     flocking_desired_distance: 18.0
     amac_recovery_mode: nominal_step
     amac_sitl_lockstep: false
+    amac_evaluation_clock: synchronized
     amac_dcpa_use_odometry: true

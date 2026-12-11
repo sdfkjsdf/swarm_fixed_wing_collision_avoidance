@@ -44,6 +44,10 @@ public:
     // Exports stage + MASD/graph observations only after the executor stops.
     void stopAndWriteStageTiming(std::ostream & out);
     void setActivationEnabled(bool enabled) noexcept;
+    bool pushPeerState(const formation::AlignedPeerState & sample) noexcept
+    {
+        return m_worker.pushPeerState(sample);
+    }
     bool pushDcpaOdometry(const selection::DcpaOdometrySample & sample) noexcept
     {
         return m_worker.pushDcpaOdometry(sample);
@@ -67,6 +71,9 @@ private:
     int m_total_agent_count{0};
     bool m_enabled{false};
     bool m_measure_pipeline{false};
+    struct DecisionSendTiming { std::uint64_t stamp_us, steady_ns, wall_ns; };
+    std::vector<DecisionSendTiming> m_decision_sends;
+    std::size_t m_decision_send_drops{};
     DecisionCallback m_decision_callback;
     selection::ManeuverSelectionWorker m_worker;
 

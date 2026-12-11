@@ -351,6 +351,12 @@ static void fiveRuntimesPublishSameJointDecision(bool graph)
         if (graph) {
             EXPECT_TRUE(decisions[aircraft]->proposed_component_graph);
             EXPECT_GT(decisions[aircraft]->evaluated_combination_count, 0U);
+            // Each worker must score the original transmitted library, even
+            // after four newer local refreshes and four live peer updates.
+            for (std::size_t peer = 0; peer < aircraft_count; ++peer) {
+                EXPECT_EQ(decisions[aircraft]->selected_candidate_source_timestamps_us[peer],
+                          start);
+            }
         } else {
             EXPECT_EQ(decisions[aircraft]->evaluated_combination_count, 243U);
         }

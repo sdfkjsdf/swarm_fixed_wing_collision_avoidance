@@ -2812,6 +2812,111 @@ TEST(ManeuverSelectionWorker, DcpaAndNominalReturnAreIndependent)
     }
 }
 
+TEST(EvaluationClock, CorrectsBothOffsetSignsAndRejectsMissingExpiredOrUnboundedMapping)
+{
+    cs::EvaluationClock pc(true), pi(false);
+    EXPECT_EQ(pc.at(100'005'000, 5'000'000).reference_us, 100'005'000U);
+    EXPECT_EQ(pi.at(100'005'000, 5'000'000).reference_us, 0U);
+    ASSERT_TRUE(pi.publish({100'000'000, 5'000'000, 15'000, 1200}));
+    EXPECT_EQ(pi.at(100'020'000, 5'020'000).reference_us, 100'005'000U);
+    EXPECT_EQ(pi.at(100'020'000, 5'002'000).reference_us, 0U);
+    EXPECT_EQ(pi.at(103'000'001, 8'000'001).reference_us, 0U);
+    ASSERT_TRUE(pi.publish({100'000'000, 5'000'000, -5000, 2501}));
+    EXPECT_EQ(pi.at(100'000'000, 5'000'000).reference_us, 0U);
+    ASSERT_TRUE(pi.publish({100'000'000, 5'000'000, -5000, 1000}));
+    EXPECT_EQ(pi.at(100'000'000, 5'000'000).reference_us, 100'005'000U);
+    EXPECT_TRUE(cs::CpaGuardReturn::fresh(100'005'000, 100'001'000, 100'000));
+    EXPECT_FALSE(cs::CpaGuardReturn::fresh(100'005'000, 100'005'001, 100'000));
+    EXPECT_TRUE(cs::CpaGuardReturn::fresh(100'005'000, 99'905'000, 100'000));
+    EXPECT_FALSE(cs::CpaGuardReturn::fresh(100'005'000, 99'904'999, 100'000));
+}
+
+TEST(EvaluationClock, LocalRemoteAndLockstepUseIdenticalFrameBoundaries)
+{
+    cs::EvaluationClock pc(true), remote(false), sim(true, true);
+    constexpr std::int64_t wall = 100'000'001, steady = 5'000'000;
+    ASSERT_TRUE(remote.publish({wall+12'000, steady, 12'000, 100}));
+    sim.observeSimulationTime(wall);
+    const auto frame = cs::controlFrame(pc.at(wall, steady).reference_us);
+    EXPECT_EQ(frame, 100'000'000U);
+    EXPECT_EQ(cs::controlFrame(remote.at(wall+12'000, steady).reference_us), frame);
+    EXPECT_EQ(cs::controlFrame(sim.at(999, steady).reference_us), frame);
+    sim.observeSimulationTime(wall-100'000);
+    EXPECT_EQ(cs::controlFrame(sim.at(999, steady).reference_us), frame);
+}
+
+TEST(ManeuverSelectionWorker, SynchronizedFramesUseOneTimeForTrajectoryActivationAndRecovery)
+{
+    constexpr std::uint64_t start = 6'500'000, end = start + 300'000;
+    auto p0 = params(0), p1 = params(1);
+    p0.exhaustive_test_mode = p1.exhaustive_test_mode = true;
+    p0.evaluator_params.full_horizon_ad_enabled = p1.evaluator_params.full_horizon_ad_enabled = true;
+    p0.recovery_mode = cs::RecoveryMode::RollDamping;
+    std::uint64_t reference = start;
+    p0.evaluation_clock = p1.evaluation_clock = [&] {
+        return cs::EvaluationTime{static_cast<std::int64_t>(reference), reference, 0};
+    };
+    auto local = std::make_unique<cs::ManeuverSelectionWorker>(p0);
+    auto peer = std::make_unique<cs::ManeuverSelectionWorker>(p1);
+    ASSERT_TRUE(local->pushPublishedSetpoint(publishedInput(start, 0)));
+    ASSERT_TRUE(peer->pushPublishedSetpoint(publishedInput(start, 0)));
+    cs::ManeuverSelectionWorkerOutput own, other;
+    for (auto t = start; t <= end; t += cs::control_period_us) {
+        reference = t + 17'000;
+        ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(t)));
+        ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(t)));
+        // A later observation has arrived already. It must not hide the causal source.
+        ASSERT_TRUE(local->pushOwnshipBelief(beliefSnapshot(t, -5, 0, 20, 0)));
+        own = pushGraphBeliefAndProcess(*local, beliefSnapshot(t+9'000, -5, 0, 20, 0));
+        other = pushGraphBeliefAndProcess(*peer, beliefSnapshot(t, 5, 0, -20, 0));
+        ASSERT_GT(own.intent_packet_count, 0U);
+        EXPECT_EQ(own.generated_timestamp_us, t);
+        EXPECT_EQ(own.intent_packets[0].source_timestamp_us, t);
+        exchangePackets(*local, *peer, own, other);
+        if (t == start + 250'000) {
+            const auto committed = confirmTwoAircraftProposal(*local, *peer, own, other);
+            ASSERT_TRUE(committed[0].has_decision);
+            EXPECT_EQ(committed[0].decision.recovery_timestamp_us, t);
+        }
+    }
+    ASSERT_TRUE(own.has_decision);
+    EXPECT_EQ(own.decision.recovery_timestamp_us, end);
+    reference = 0;
+    ASSERT_TRUE(local->processPendingForTest());
+    const auto fault = local->tryPopOutput();
+    ASSERT_TRUE(fault && fault->has_decision);
+    EXPECT_EQ(fault->decision.recovery_timestamp_us, 0U);
+    EXPECT_FALSE(fault->decision.cpa_clear);
+    EXPECT_FALSE(fault->decision.activation_just_ended);
+    EXPECT_EQ(fault->intent_packet_count, 0U);
+    reference = end - cs::control_period_us;
+    local->processPendingForTest();
+    EXPECT_FALSE(local->tryPopOutput());
+    const auto next = end + cs::control_period_us;
+    reference = next + 1;
+    ASSERT_TRUE(local->pushOwnshipBelief(beliefSnapshot(next, -4, 0, 20, 0)));
+    local->processPendingForTest();
+    EXPECT_FALSE(local->tryPopOutput());
+    // Even when guidance is missing the safety monitor still runs this frame.
+    reference = next + cs::control_period_us/2;
+    ASSERT_TRUE(local->processPendingForTest());
+    const auto missing = local->tryPopOutput();
+    ASSERT_TRUE(missing && missing->has_decision);
+    EXPECT_EQ(missing->generated_timestamp_us, next);
+    EXPECT_EQ(missing->decision.recovery_timestamp_us, next);
+    EXPECT_FALSE(missing->decision.nominal_setpoint_available);
+    // A late nominal command can certify this same frame without a second
+    // trajectory refresh or a new timestamp.
+    ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(next)));
+    ASSERT_TRUE(local->processPendingForTest());
+    const auto ready = local->tryPopOutput();
+    ASSERT_TRUE(ready && ready->has_decision);
+    EXPECT_EQ(ready->intent_packet_count, 0U);
+    EXPECT_EQ(ready->decision.recovery_timestamp_us, next);
+    EXPECT_TRUE(ready->decision.nominal_setpoint_available);
+    EXPECT_EQ(ready->decision.nominal_setpoint_timestamp_us, next);
+}
+
 TEST(ManeuverSelectionWorker, RecoveryCommitUsesLocalElapsedTimeAndRejectsFutureNominal)
 {
     for (const auto offset : {8'000ULL, 12'001ULL}) {
@@ -2852,16 +2957,24 @@ TEST(ManeuverSelectionWorker, RecoveryCommitUsesLocalElapsedTimeAndRejectsFuture
 }
 
 enum class RecoveryGap { None, FutureTarget, MissingTarget, MissingPeer, StaleReport, UnsafeHold };
+enum class StatusGap {
+    None, Late, AtLimit, Expired, Future, Zero, OldOdometry, MissingExecution,
+    UnsafePeer, SilentPeer, OriginalPolicy
+};
 
 static void exerciseRecovery(cs::RecoveryMode mode, bool delayed = false,
                              bool compensate = false, bool retry = false,
-                             RecoveryGap gap = RecoveryGap::None)
+                             RecoveryGap gap = RecoveryGap::None, StatusGap status_gap = StatusGap::None)
 {
+    const bool testing_status = status_gap != StatusGap::None;
     auto p0 = params(0);
     auto p1 = params(1);
     p0.exhaustive_test_mode = p1.exhaustive_test_mode = true;
     p0.evaluator_params.full_horizon_ad_enabled = p1.evaluator_params.full_horizon_ad_enabled = true;
     p0.recovery_mode = mode;
+    p0.dcpa_use_odometry = testing_status;
+    if (status_gap != StatusGap::OriginalPolicy)
+        p0.recovery_report_gap_hold = testing_status;
     p0.dcpa_use_compensated_belief = compensate;
     p0.release_margin_m = 1.0;
     auto local = std::make_unique<cs::ManeuverSelectionWorker>(p0);
@@ -2898,25 +3011,70 @@ static void exerciseRecovery(cs::RecoveryMode mode, bool delayed = false,
     const int extra = delayed ? 3 : 0;
     // The retry fixture keeps nominal guidance unsafe for two more
     // frames. The first passing check after an abort cannot re-enter.
-    const int handoff = retry || gap == RecoveryGap::MissingTarget ? 4 : 2;
+    const bool silence = status_gap == StatusGap::SilentPeer
+        || status_gap == StatusGap::OriginalPolicy;
+    const int handoff = retry || gap == RecoveryGap::MissingTarget ? 4 : (silence ? 3 : 2);
     float first_recovery = 0.F;
     for (int step = -extra; step <= handoff; ++step) {
         SCOPED_TRACE(step);
         const auto stamp = start + 300'000 + (step + extra) * 50'000;
         ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(stamp)));
         const bool unsafe = gap == RecoveryGap::UnsafeHold && step == 1;
+        const bool gap_tick = testing_status && step == 1;
+        const bool withheld = silence && step > 0 && step < handoff;
+        const bool separated = step == handoff || (gap_tick && !silence);
+        const float peer_speed = gap_tick && status_gap == StatusGap::UnsafePeer ? -20.F : 20.F;
+        double peer_n = separated ? 500. : turn.back().p_n - 80.;
+        double peer_e = separated && testing_status ? 0. : turn.back().p_e;
+        if (gap_tick && status_gap == StatusGap::UnsafePeer) {
+            // Straight nominal motion stays clear. One of the peer's roll
+            // alternatives intersects our held trajectory at four seconds.
+            auto held = emergency;
+            held.a_lat_cmd = first_recovery;
+            std::array<ce::PredictState, 41> own_turn{};
+            predictor.predict(ce::PredictState{0, 0, 100, 20, 0, 0, 0}, held, 0.1, own_turn);
+            std::array<ce::PredictState, 41> opposing{};
+            predictor.predict(ce::PredictState{0, 0, 100, 20, float(M_PI), 0, 0}, emergency, 0.1, opposing);
+            peer_n = own_turn.back().p_n - opposing.back().p_n;
+            peer_e = own_turn.back().p_e - opposing.back().p_e;
+        }
         other = pushBeliefAndProcess(*peer, beliefSnapshot(stamp,
-            unsafe ? 1. : step == handoff ? 500. : turn.back().p_n - 80.,
-            unsafe ? 0. : turn.back().p_e, 20, 0));
-        for (std::size_t k = 0; k < other.intent_packet_count; ++k)
-            ASSERT_TRUE(local->pushRemoteIntent(1, other.intent_packets[k]));
+            unsafe ? 1. : peer_n, unsafe ? 0. : peer_e, peer_speed, 0));
+        if (gap_tick && status_gap == StatusGap::MissingExecution) {
+            for (std::size_t k = 0; k < other.intent_packet_count; ++k)
+                other.intent_packets[k].source_execution_input_available = false;
+        }
+        if (!withheld) {
+            for (std::size_t k = 0; k < other.intent_packet_count; ++k)
+                ASSERT_TRUE(local->pushRemoteIntent(1, other.intent_packets[k]));
+        }
         auto report = peerDecision(commits[1].decision);
         report.activation_requested = report.command_execution_requested = false;
         report.nominal_setpoint_timestamp_us = stamp;
         const bool stale = step == 1 && (gap == RecoveryGap::None || gap == RecoveryGap::StaleReport);
         report.recovery_timestamp_us = stale ? stamp - 100'001 : stamp;
+        if (testing_status) {
+            // Start from an admitted report, then let that same report age
+            // through the ordinary 100 ms window while the peer moves clear.
+            if (step <= 1) {
+                const auto age = status_gap == StatusGap::AtLimit ? 100'000 : 75'000;
+                report.nominal_setpoint_timestamp_us = start + 300'000 - age;
+                report.recovery_timestamp_us = report.nominal_setpoint_timestamp_us;
+            }
+            if (gap_tick) {
+                if (status_gap == StatusGap::Expired) report.recovery_timestamp_us = stamp - 150'001;
+                if (status_gap == StatusGap::Future) report.recovery_timestamp_us = stamp + 1;
+                if (status_gap == StatusGap::Zero) report.recovery_timestamp_us = 0;
+            }
+            // Keep the previous sample strictly older than the 50 ms limit.
+            const auto odom = status_gap == StatusGap::OldOdometry
+                ? stamp - (gap_tick ? 50'001 : 2) : stamp;
+            ASSERT_TRUE(local->pushDcpaOdometry({0, stamp, {0,0,-100}, {20,0,0}, 0, true}));
+            ASSERT_TRUE(local->pushDcpaOdometry({1, odom,
+                {float(peer_n), float(peer_e), -100}, {peer_speed,0,0}, 0, true}));
+        }
         if (step == 1 && gap == RecoveryGap::MissingPeer) report.nominal_setpoint_available = false;
-        ASSERT_TRUE(local->pushRemoteDecision(1, report));
+        if (!withheld) ASSERT_TRUE(local->pushRemoteDecision(1, report));
         auto target = nominalSnapshot(stamp, 20, candidates.find(0)->a_lat_cmd);
         if (step > 0 && step < handoff && gap != RecoveryGap::None) {
             if (gap == RecoveryGap::FutureTarget) target.timestamp_us += 1'275;
@@ -2929,6 +3087,35 @@ static void exerciseRecovery(cs::RecoveryMode mode, bool delayed = false,
         ASSERT_TRUE(own.has_decision);
         const auto & decision = own.decision;
         if (step == 0) first_recovery = decision.ownship_input.a_lat_cmd;
+        if (withheld && status_gap == StatusGap::OriginalPolicy) {
+            EXPECT_TRUE(decision.command_execution_requested);
+            EXPECT_FALSE(decision.recovery_active);
+            if (step == 1) {
+                EXPECT_STREQ(own.recovery_trace.reason, "stale_report");
+                EXPECT_EQ(own.recovery_trace.peer_report_us, stamp - 125'000);
+                EXPECT_EQ(own.recovery_trace.peer_state_us, stamp - 50'000);
+            }
+            continue;
+        }
+        if (gap_tick || withheld) {
+            const bool hold = status_gap == StatusGap::Late || status_gap == StatusGap::AtLimit
+                || (silence && step == 1);
+            EXPECT_FALSE(decision.post_release_safe);
+            EXPECT_FALSE(decision.post_release_evaluated);
+            EXPECT_TRUE(decision.command_execution_requested);
+            EXPECT_EQ(decision.recovery_active, hold) << own.recovery_trace.reason;
+            EXPECT_FLOAT_EQ(decision.ownship_input.a_lat_cmd, hold ? first_recovery : emergency.a_lat_cmd);
+            EXPECT_STREQ(own.recovery_trace.event, hold ? "hold" : "fallback");
+            if (hold) {
+                EXPECT_STREQ(own.recovery_trace.reason, "report_gap");
+                EXPECT_EQ(own.recovery_trace.peer_report_us, report.recovery_timestamp_us);
+                EXPECT_EQ(own.recovery_trace.peer_state_us, withheld ? stamp - 50'000 : stamp);
+            }
+            if (silence && step == 2) EXPECT_STREQ(own.recovery_trace.reason, "stale_report");
+            if (status_gap == StatusGap::OldOdometry) EXPECT_STREQ(own.recovery_trace.reason, "hold_odometry");
+            if (status_gap == StatusGap::UnsafePeer) EXPECT_STREQ(own.recovery_trace.reason, "hold_peer_ad");
+            continue;
+        }
         if (step > 0 && step < handoff && gap != RecoveryGap::None) {
             const bool hold = (gap == RecoveryGap::FutureTarget || gap == RecoveryGap::MissingTarget)
                 && step <= 2;
@@ -2959,6 +3146,39 @@ static void exerciseRecovery(cs::RecoveryMode mode, bool delayed = false,
     }
 }
 
+TEST(ManeuverSelectionWorker, DefaultNominalStepStillRejectsLateStatusAndTracesCachedStamps)
+{
+    exerciseRecovery(cs::RecoveryMode::NominalStep, false, false, false,
+                     RecoveryGap::None, StatusGap::OriginalPolicy);
+}
+
+TEST(ManeuverSelectionWorker, ReportGapHoldRejectsIncompatibleConfigurations)
+{
+    auto p = params(0);
+    p.recovery_mode = cs::RecoveryMode::NominalStep;
+    p.evaluator_params.full_horizon_ad_enabled = true;
+    p.recovery_report_gap_hold = true;
+    p.exhaustive_test_mode = true;
+    p.dcpa_use_odometry = false;
+    EXPECT_FALSE(std::make_unique<cs::ManeuverSelectionWorker>(p)->start());
+    p.dcpa_use_odometry = true;
+    p.exhaustive_test_mode = false;
+    EXPECT_FALSE(std::make_unique<cs::ManeuverSelectionWorker>(p)->start());
+    p.exhaustive_test_mode = true;
+    p.recovery_mode = cs::RecoveryMode::RollDamping;
+    EXPECT_FALSE(std::make_unique<cs::ManeuverSelectionWorker>(p)->start());
+}
+
+TEST(ManeuverSelectionWorker, LateNominalStatusCanOnlyHoldWithIndependentEvidence)
+{
+    for (auto item : {StatusGap::Late, StatusGap::AtLimit, StatusGap::Expired,
+                      StatusGap::Future, StatusGap::Zero, StatusGap::OldOdometry,
+                      StatusGap::MissingExecution, StatusGap::UnsafePeer, StatusGap::SilentPeer}) {
+        SCOPED_TRACE(static_cast<int>(item));
+        exerciseRecovery(cs::RecoveryMode::NominalStep, false, false, false, RecoveryGap::None, item);
+    }
+}
+
 TEST(ManeuverSelectionWorker, MissingReturnTargetOnlyPermitsFreshlyCertifiedBoundedHold)
 {
     for (const auto gap : {RecoveryGap::FutureTarget, RecoveryGap::MissingTarget,
@@ -2978,7 +3198,8 @@ TEST(ManeuverSelectionWorker, RetryWaitsForASecondCertifiedRecoveryCommand)
 TEST(ManeuverSelectionWorker, RecoveryRequiresFreshPeerAndRetainsEmergencyFallback)
 {
     for (auto mode : {cs::RecoveryMode::Disabled, cs::RecoveryMode::RollDamping,
-                      cs::RecoveryMode::NearestAlignment, cs::RecoveryMode::NominalStep}) {
+                      cs::RecoveryMode::NearestAlignment, cs::RecoveryMode::NominalStep,
+                      cs::RecoveryMode::ReachableBankFive, cs::RecoveryMode::FullInputFive}) {
         SCOPED_TRACE(static_cast<int>(mode));
         exerciseRecovery(mode);
         exerciseRecovery(mode, true);

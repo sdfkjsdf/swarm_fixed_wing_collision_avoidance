@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cmath>
 #include <limits>
 
 #include <collision_avoidance/common/SpscQueue.hpp>
@@ -31,6 +32,9 @@ struct ControlState
     double timestamp{0.0};
     int check_vehicle_id{0};
     bool update_state{false};
+    // Source measurement before propagation. Legacy replay supplies timestamp only.
+    double source_timestamp{std::numeric_limits<double>::quiet_NaN()};
+    double sourceTime() const { return std::isfinite(source_timestamp) ? source_timestamp : timestamp; }
 };
 
 /* Immutable main-to-RT snapshot of all active agents. */
