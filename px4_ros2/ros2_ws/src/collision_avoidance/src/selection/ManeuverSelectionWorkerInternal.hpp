@@ -91,6 +91,7 @@ inline bool validParams(const ManeuverSelectionWorkerParams & params) noexcept
         || params.trajectory_refresh_period_us == 0
         || params.candidate_refresh_period_us == 0
         || params.coordination_delay_us == 0
+        || (params.dcpa_use_execution_trajectory && !params.dcpa_use_odometry)
         || (params.dcpa_use_odometry
             && (params.dcpa_use_compensated_belief || params.joint_return_enabled
                 || params.dependency_return_enabled || params.cpa_guard_return_enabled

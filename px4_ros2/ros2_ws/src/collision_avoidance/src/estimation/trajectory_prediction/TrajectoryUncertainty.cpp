@@ -56,23 +56,6 @@ std::array<float, 4> applyAttitudeError(
     return result;
 }
 
-PredictState beliefMeanToPredictState(
-    const std::array<float, 4> & q,
-    const std::array<float, 3> & velocity,
-    const std::array<float, 3> & position)
-{
-    const float speed = std::sqrt(
-        velocity[0] * velocity[0] + velocity[1] * velocity[1]
-        + velocity[2] * velocity[2]);
-    const float roll = std::atan2(
-        2.0F * (q[0] * q[1] + q[2] * q[3]),
-        1.0F - 2.0F * (q[1] * q[1] + q[2] * q[2]));
-
-    return {
-        position[0], position[1], -position[2], speed,
-        std::atan2(velocity[1], velocity[0]), -velocity[2], roll};
-}
-
 bool finiteState(const PredictState & state)
 {
     const auto value = toArray(state);
@@ -138,6 +121,23 @@ std::array<float, Rows * Rows> transformCovariance(
 
 }  // namespace
 
+PredictState predictStateFromNed(
+    const std::array<float, 4> & q,
+    const std::array<float, 3> & velocity,
+    const std::array<float, 3> & position)
+{
+    const float speed = std::sqrt(
+        velocity[0] * velocity[0] + velocity[1] * velocity[1]
+        + velocity[2] * velocity[2]);
+    const float roll = std::atan2(
+        2.0F * (q[0] * q[1] + q[2] * q[3]),
+        1.0F - 2.0F * (q[1] * q[1] + q[2] * q[2]));
+
+    return {
+        position[0], position[1], -position[2], speed,
+        std::atan2(velocity[1], velocity[0]), -velocity[2], roll};
+}
+
 TrajectoryUncertainty::TrajectoryUncertainty(const UncertaintyParams & params)
 : m_params(params)
 {
@@ -148,7 +148,7 @@ bool TrajectoryUncertainty::initializeFromEstimatorBelief(
     PredictState & state,
     PredictStateCovariance & covariance) const
 {
-    state = beliefMeanToPredictState(
+    state = predictStateFromNed(
         belief.attitude_q, belief.velocity_ned, belief.position_ned);
     if (!finiteState(state)) {
         return false;
@@ -186,7 +186,7 @@ bool TrajectoryUncertainty::initializeFromEstimatorBelief(
     constexpr float angle_step = 1.0e-3F;
     for (std::size_t axis = 0; axis < 3; ++axis) {
         const auto roll = [&](float step) {
-            return beliefMeanToPredictState(
+            return predictStateFromNed(
                 applyAttitudeError(belief.attitude_q, axis, step), velocity, belief.position_ned).phi;
         };
         jacobian[6 * kZ + axis] = wrapAngle(roll(angle_step) - roll(-angle_step))

@@ -488,6 +488,7 @@ bool ManeuverSelectionWorker::processPending(
         m_nominal_published_us = 0;
         m_published_input_head = 0;
         m_published_input_count = 0;
+        m_execution_commands[m_params.vehicle_id] = {};
         m_input_storage->beliefs = {};
         m_latest_belief_timestamp_us = 0;
         m_has_latest_belief = false;
@@ -866,6 +867,12 @@ bool ManeuverSelectionWorker::acceptPublishedSetpoint(
         && (std::isfinite(u.h_cmd) || std::isnan(u.h_cmd))
         && std::isfinite(u.h_dot_cmd) && std::isfinite(u.a_lat_cmd);
     m_nominal_published_us = entry.valid && !entry.avoidance ? snapshot.timestamp_us : 0;
+    const auto record_execution = [&] {
+        if (m_params.dcpa_use_execution_trajectory) {
+            m_execution_commands[m_params.vehicle_id].observe({entry.timestamp_us, entry.input,
+                static_cast<float>(entry.roll_setpoint_rad), entry.valid});
+        }
+    };
     if (m_published_input_count > 0) {
         auto & last = (*m_published_inputs)[(m_published_input_head
             + m_published_inputs->size() - 1) % m_published_inputs->size()];
@@ -873,6 +880,7 @@ bool ManeuverSelectionWorker::acceptPublishedSetpoint(
         if (entry.timestamp_us == last.timestamp_us) {
             entry.roll_setpoint_rad = last.roll_setpoint_rad;
             last = entry;
+            record_execution();
             return true;
         }
         entry.roll_setpoint_rad = last.valid
@@ -886,9 +894,11 @@ bool ManeuverSelectionWorker::acceptPublishedSetpoint(
                     || (std::isnan(u.h_cmd) && std::isnan(previous.h_cmd)))
                 && u.h_dot_cmd == previous.h_dot_cmd
                 && u.a_lat_cmd == previous.a_lat_cmd))) {
-            return true; // Store changes, not identical publication heartbeats.
+            record_execution();
+            return true; // The separate belief history only needs command changes.
         }
     }
+    record_execution();
     (*m_published_inputs)[m_published_input_head] = entry;
     m_published_input_head =
         (m_published_input_head + 1) % m_published_inputs->size();
@@ -990,12 +1000,19 @@ bool ManeuverSelectionWorker::acceptRemoteCandidateSet(
         return false;
     }
     const auto index = static_cast<std::size_t>(remote_vehicle_id);
+    const auto record_execution = [&] {
+        if (!m_params.dcpa_use_execution_trajectory) return;
+        const auto & intent = completed.candidates[0];
+        m_execution_commands[index].observe({intent.source_timestamp_us, intent.source_execution_input,
+            intent.cone.front().mean.phi_setpoint, intent.source_execution_input_available});
+    };
     if (completed.count == 1
         && completed.candidate_set_kind == estimation::CandidateSetKind::LegacyRoll) {
         auto & live = m_live_peer_intents[index];
         if (!m_params.exhaustive_test_mode || !completed.source_timestamp_us
             || (live.valid && (completed.selection_epoch < live.intent.selection_epoch
                 || completed.source_timestamp_us <= live.intent.source_timestamp_us))) return false;
+        record_execution();
         live.intent = completed.candidates[0];
         live.valid = true;
         return true;
@@ -1033,6 +1050,7 @@ bool ManeuverSelectionWorker::acceptRemoteCandidateSet(
         m_remote_previous_caches[index] = remote_cache;
         retain_selected(remote_cache);
     }
+    record_execution();
     remote_cache = completed;
     freezeRemoteCertificationCandidatesForCurrentEpoch(remote_vehicle_id);
     retain_selected(remote_cache);

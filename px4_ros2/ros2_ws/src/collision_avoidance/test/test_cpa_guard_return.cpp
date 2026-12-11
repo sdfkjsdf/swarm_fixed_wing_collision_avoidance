@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <collision_avoidance/selection/ExecutionCommandHistory.hpp>
+#include <collision_avoidance/selection/ExecutionDcpa.hpp>
 #include <collision_avoidance/selection/DcpaOdometry.hpp>
 #include <collision_avoidance/selection/RecoveryGuidance.hpp>
 #include <collision_avoidance/selection/CpaGuardReturn.hpp>
@@ -385,5 +387,100 @@ TEST(DcpaOdometry, RejectsStaleOrInvalidAffectedPeersAndUsesVerticalMotion)
     EXPECT_FALSE(tracks.clear(episode, 0, 200002, 100000));
     tracks.observe({1, 200003, {30,0,0}, {NAN,0,0}, 0, true});
     EXPECT_FALSE(tracks.clear(episode, 0, 200003, 100000));
+}
+
+TEST(ExecutionDcpa, ClosestApproachBetweenSamplesAndFrozenThreshold)
+{
+    estimation::PredictionMeanTrajectory own{}, peer{};
+    for (auto & state : peer) state.p_n = 16.F;
+    peer.front().p_n = -16.F;
+    for (auto & state : peer) state.h = 10.F;
+    DcpaTermination gate;
+    DcpaTermination::Budgets budget{};
+    budget[1] = 10.;
+    gate.addThreats(500, 2U, budget);
+    auto minimum = minimumExecutionSeparation(own, peer);
+    EXPECT_DOUBLE_EQ(minimum, 10.);
+    EXPECT_FALSE(gate.distanceClear(1, 700, 650, 100, minimum));
+    for (auto & state : peer) state.h += .1F;
+    minimum = minimumExecutionSeparation(own, peer);
+    EXPECT_TRUE(gate.distanceClear(1, 700, 650, 100, minimum));
+    EXPECT_FALSE(gate.distanceClear(2, 700, 650, 100, minimum));
+    EXPECT_FALSE(gate.distanceClear(1, 700, 500, 300, minimum));
+    EXPECT_FALSE(gate.distanceClear(1, 700, 550, 100, minimum));
+    peer.back().h = NAN;
+    EXPECT_FALSE(std::isfinite(minimumExecutionSeparation(own, peer)));
+}
+
+TEST(ExecutionDcpa, InwardTurnsFromParallelFlightChangeTheReleaseDecision)
+{
+    estimation::TrajectoryPredict model(estimation::PredictParams{});
+    DcpaOdometrySample own{0, 200, {0.F, 0.F, -80.F}, {20.F, 0.F, 0.F},
+                           0, true, {1.F, 0.F, 0.F, 0.F}};
+    auto peer = own;
+    peer.position[1] = 22.F;
+    DcpaTermination gate;
+    DcpaTermination::Budgets budget{};
+    budget[1] = 10.;
+    gate.addThreats(100, 2U, budget);
+    EXPECT_TRUE(gate.pairClear(1, 200, 200, 100, {0.,22.,0.}, {0.,0.,0.}));
+    estimation::PredictionMeanTrajectory a, b;
+    ASSERT_TRUE(predictHeldPath(own, 200, {20.F, NAN, 0.F, 6.F}, 0.F, model, a));
+    ASSERT_TRUE(predictHeldPath(peer, 200, {20.F, NAN, 0.F, -6.F}, 0.F, model, b));
+    const auto minimum = minimumExecutionSeparation(a, b);
+    EXPECT_NEAR(minimum, 0., .01);
+    EXPECT_FALSE(gate.distanceClear(1, 200, 200, 100, minimum));
+}
+
+TEST(ExecutionDcpa, HoldsPublishedCommandAndUsesMeasuredAttitude)
+{
+    estimation::TrajectoryPredict model(estimation::PredictParams{});
+    DcpaOdometrySample sample{0, 1000000, {30.F, 0.F, -100.F}, {20.F, 0.F, 0.F},
+                              0, true, {1.F, 0.F, 0.F, 0.F}};
+    estimation::PredictionMeanTrajectory straight, turning;
+    const estimation::PredictInput level{20.F, NAN, 0.F, 0.F};
+    ASSERT_TRUE(predictHeldPath(sample, 1050000, level, 0.F, model, straight));
+    EXPECT_NEAR(straight.front().p_n, 31., 1.e-4);
+    EXPECT_NEAR(straight.back().p_n, 121., .01);
+    ASSERT_TRUE(predictHeldPath(sample, 1050000, {20.F, NAN, 0.F, 6.F}, 0.F, model, turning));
+    EXPECT_GT(turning.back().p_e, 10.F);
+    EXPECT_LT(turning.back().p_n, straight.back().p_n);
+    sample.attitude_q = {std::cos(.15F), std::sin(.15F), 0.F, 0.F};
+    ASSERT_TRUE(predictHeldPath(sample, 1050000, level, 0.F, model, turning));
+    EXPECT_NEAR(turning.front().phi, .30F, 1.e-5);
+    EXPECT_GT(turning.back().p_e, 0.F);
+    EXPECT_FALSE(predictHeldPath(sample, 990000, level, 0.F, model, turning));
+    sample.attitude_q = {};
+    EXPECT_FALSE(predictHeldPath(sample, 1050000, level, 0.F, model, turning));
+}
+TEST(ExecutionCommandHistory, SelectsFreshPublicationAtOrBeforeFrame)
+{
+    ExecutionCommandHistory samples;
+    samples.observe({95000, {20.F,NAN,0.F,-6.F}, -.4F, true});
+    samples.observe({105000, {20.F,NAN,0.F,6.F}, .1F, true});
+    const auto * p = samples.at(100000, 10000);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(p->stamp, 95000u);
+    EXPECT_EQ(p->input.a_lat_cmd, -6.F);
+    EXPECT_EQ(samples.at(100000, 4999), nullptr);
+    EXPECT_EQ(samples.at(94000, 10000), nullptr);
+    samples.observe({99000, {}, 0.F, false});
+    EXPECT_EQ(samples.at(100000, 10000), nullptr);
+    ASSERT_NE(samples.at(105000, 0), nullptr);
+}
+
+TEST(ExecutionCommandHistory, HandlesHeartbeatsReplacementAndBoundedReordering)
+{
+    ExecutionCommandHistory samples;
+    for (unsigned i = 1; i <= 40; ++i) samples.observe({10*i, {}, 0.F, true});
+    EXPECT_EQ(samples.at(80, 0), nullptr);
+    ASSERT_NE(samples.at(90, 0), nullptr);
+    samples.observe({50, {}, 0.F, true});
+    samples.observe({375, {}, .75F, true});
+    ASSERT_NE(samples.at(376, 1), nullptr);
+    EXPECT_EQ(samples.at(376, 1)->roll_setpoint, .75F);
+    samples.observe({375, {}, 0.F, false});
+    EXPECT_EQ(samples.at(376, 10), nullptr);
+    ASSERT_NE(samples.at(400, 0), nullptr);
 }
 }  // namespace collision_avoidance::selection

@@ -1,4 +1,5 @@
 #include "ManeuverSelectionWorkerInternal.hpp"
+#include <collision_avoidance/selection/ExecutionDcpa.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -546,10 +547,77 @@ bool ManeuverSelectionWorker::peerStateAt(std::size_t id,
         m_predictor, m_uncertainty, state, covariance);
 }
 
+bool ManeuverSelectionWorker::executionDcpaClear(std::uint64_t now_us, std::uint64_t max_age_us) const
+{
+    const auto trace = [&](const char * reason, int id, std::uint64_t stamp = 0, double range = NAN) {
+        if (m_stopped_stage_timing)
+            m_stopped_stage_timing->appendExecution({now_us, stamp, reason, id, range});
+    };
+    const auto predict = [&](const DcpaOdometrySample & sample, const ExecutionPublication & command,
+                             estimation::PredictionMeanTrajectory & path) {
+        const double age_s = (now_us - command.stamp) * 1.e-6;
+        const auto roll = m_predictor.rollSetpointAfter(command.roll_setpoint, command.input, age_s);
+        return predictHeldPath(sample, now_us, command.input, roll, m_predictor, path);
+    };
+
+    const int self = m_params.vehicle_id;
+    const auto affected = m_dcpa.affected();
+    const auto & tracks = m_input_storage->dcpa_tracks;
+    const auto * own = tracks.at(self, now_us, max_age_us);
+    if (!affected || !own) {
+        trace("own_odometry_or_episode", self);
+        return false;
+    }
+    const auto * own_command = m_execution_commands[self].at(
+        now_us, std::min(max_age_us, m_params.maximum_belief_delay_us));
+    if (!own_command) {
+        trace("own_command_unavailable", self);
+        return false;
+    }
+    if (m_latest_published_input_timestamp_us > now_us)
+        trace("own_command_asof", self, own_command->stamp);
+    estimation::PredictionMeanTrajectory own_path, peer_path;
+    if (!predict(*own, *own_command, own_path)) {
+        trace("own_prediction", self);
+        return false;
+    }
+
+    for (int id = 0; id < m_params.total_agent_count; ++id) {
+        if (!(affected & (std::uint32_t{1} << id))) continue;
+        const auto * peer = tracks.at(id, now_us, max_age_us);
+        if (!peer) {
+            trace("peer_odometry", id);
+            return false;
+        }
+        const auto * peer_command = m_execution_commands[id].at(now_us, max_age_us);
+        if (!peer_command) {
+            trace("peer_command_unavailable", id);
+            return false;
+        }
+        const auto oldest_us = std::min(own->sample_us, peer->sample_us);
+        if (!m_dcpa.observedSinceEntry(id, oldest_us)) {
+            trace("pre_entry_odometry", id);
+            return false;
+        }
+        if (!predict(*peer, *peer_command, peer_path)) {
+            trace("peer_prediction", id);
+            return false;
+        }
+        const double distance = minimumExecutionSeparation(own_path, peer_path);
+        if (!m_dcpa.distanceClear(id, now_us, oldest_us, max_age_us, distance)) {
+            trace("dcpa_below_entry_or_invalid", id, peer_command->stamp, distance);
+            return false;
+        }
+    }
+    trace("dcpa_clear", self);
+    return true;
+}
+
 bool ManeuverSelectionWorker::dcpaClear(std::uint64_t now_us) const
 {
     const auto affected = m_dcpa.affected();
     const auto max_age = 2 * m_params.trajectory_refresh_period_us;
+    if (m_params.dcpa_use_execution_trajectory) return executionDcpaClear(now_us, max_age);
     if (m_params.dcpa_use_odometry) {
         return m_input_storage->dcpa_tracks.clear(m_dcpa, m_params.vehicle_id, now_us, max_age);
     }

@@ -16,6 +16,7 @@
 #include <collision_avoidance/common/OrderedSpscInbox.hpp>
 #include <collision_avoidance/estimation/trajectory_prediction/TrajectoryIntent.hpp>
 #include <collision_avoidance/formation/FormationDiscrimination.hpp>
+#include <collision_avoidance/selection/ExecutionCommandHistory.hpp>
 #include <collision_avoidance/selection/PeerExecutionState.hpp>
 #include <collision_avoidance/selection/HeuristicCandidateSelector.hpp>
 #include <collision_avoidance/selection/InteractionGraph.hpp>
@@ -114,6 +115,7 @@ struct ManeuverSelectionWorkerParams
     // fusion-horizon experiment is explicitly enabled.
     bool dcpa_use_compensated_belief{false};
     bool dcpa_use_odometry{false};
+    bool dcpa_use_execution_trajectory{false};
     // Only for local lockstep PX4 instances sharing one Gazebo clock.
     bool sitl_lockstep{false};
     // The production guidance and safety loops share this DDS-domain reference.
@@ -891,6 +893,7 @@ private:
     bool peerStateAt(std::size_t id, const estimation::ReceivedTrajectoryIntent & source,
         std::uint64_t now, estimation::PredictState & state,
         estimation::PredictStateCovariance & covariance) const;
+    bool executionDcpaClear(std::uint64_t now_us, std::uint64_t max_age_us) const;
     bool dcpaClear(std::uint64_t now_us) const;
     bool recoveryCommand(std::uint64_t now_us, const NominalIntentSet & nominal,
                          const estimation::PredictInput & latch, estimation::PredictInput & out,
@@ -1036,6 +1039,7 @@ private:
     std::size_t m_published_input_head{0};
     std::size_t m_published_input_count{0};
     std::uint64_t m_latest_published_input_timestamp_us{0};
+    std::array<ExecutionCommandHistory, kMaximumSelectionAircraft> m_execution_commands{};
     std::atomic<bool> m_published_input_history_lost{false};
 
     // Selected command, activation and epoch state.

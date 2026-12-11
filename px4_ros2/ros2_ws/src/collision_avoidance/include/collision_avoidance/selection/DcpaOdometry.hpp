@@ -10,7 +10,7 @@
 namespace collision_avoidance::selection
 {
 
-// Only the instantaneous stage-1 check uses these common-NED measurements.
+// Stage-1 and recovery guards use these common-NED measurements.
 // Trajectory generation, covariance propagation and AD retain their EKF input.
 struct DcpaOdometrySample
 {
@@ -20,6 +20,7 @@ struct DcpaOdometrySample
     std::array<float, 3> velocity{};
     std::uint8_t reset_counter{};
     bool ned{};
+    std::array<float, 4> attitude_q{};  // PX4 body-to-NED, wxyz
 };
 
 class DcpaOdometry
@@ -37,6 +38,11 @@ public:
         track.latest_us = sample.sample_us;
         track.samples[track.next] = sample;
         track.next = (track.next + 1) % track.samples.size();
+    }
+
+    const DcpaOdometrySample * at(std::size_t id, std::uint64_t now, std::uint64_t age) const noexcept
+    {
+        return id < tracks_.size() ? tracks_[id].at(now, age) : nullptr;
     }
 
     bool clear(const DcpaTermination & episode, std::size_t self, std::uint64_t now_us,

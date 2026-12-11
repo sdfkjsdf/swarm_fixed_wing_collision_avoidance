@@ -14,3 +14,4 @@
     amac_sitl_lockstep: false
     amac_evaluation_clock: synchronized
     amac_dcpa_use_odometry: true
+    amac_dcpa_use_execution_trajectory: true

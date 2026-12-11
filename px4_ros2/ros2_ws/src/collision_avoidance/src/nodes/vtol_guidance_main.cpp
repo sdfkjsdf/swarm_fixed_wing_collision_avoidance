@@ -49,6 +49,7 @@ int main(int argc, char * argv[])
     node->declare_parameter<bool>("amac_recovery_report_gap_hold", false);
     node->declare_parameter<bool>("amac_dcpa_use_compensated_belief", false);
     node->declare_parameter<bool>("amac_dcpa_use_odometry", false);
+    node->declare_parameter<bool>("amac_dcpa_use_execution_trajectory", false);
     node->declare_parameter<bool>("amac_sitl_lockstep", false);
     node->declare_parameter<std::string>("amac_evaluation_clock", "scheduled");
     node->declare_parameter<double>("amac_active_switch_cost_margin", 0.0);
@@ -278,7 +279,10 @@ int main(int argc, char * argv[])
         params.dcpa_use_odometry = node->get_parameter("amac_dcpa_use_odometry").as_bool();
         params.sitl_lockstep = lockstep;
         params.evaluation_clock = [clock] { return clock->sample(); };
-        RCLCPP_INFO(node->get_logger(), "AMAC DCPA odometry=%d", params.dcpa_use_odometry);
+        params.dcpa_use_execution_trajectory =
+            node->get_parameter("amac_dcpa_use_execution_trajectory").as_bool();
+        RCLCPP_INFO(node->get_logger(), "AMAC DCPA odometry=%d execution_trajectory=%d",
+            params.dcpa_use_odometry, params.dcpa_use_execution_trajectory);
         params.dcpa_use_compensated_belief =
             node->get_parameter("amac_dcpa_use_compensated_belief").as_bool();
         RCLCPP_INFO(node->get_logger(), "AMAC Recovery mode=%s compensated_belief=%d",

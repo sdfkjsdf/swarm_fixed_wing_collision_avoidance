@@ -6,6 +6,11 @@
 namespace collision_avoidance::estimation
 {
 
+PredictState predictStateFromNed(
+    const std::array<float, 4> & q,
+    const std::array<float, 3> & velocity,
+    const std::array<float, 3> & position);
+
 class TrajectoryUncertainty
 {
 public:

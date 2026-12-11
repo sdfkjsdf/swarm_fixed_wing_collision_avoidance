@@ -43,6 +43,13 @@ public:
                    std::uint64_t max_age_us, const Vector & position,
                    const Vector & velocity) const noexcept
     {
+        return distanceClear(id, now_us, oldest_us, max_age_us,
+                             CpaGuardReturn::closest(position, velocity));
+    }
+
+    bool distanceClear(std::size_t id, std::uint64_t now_us, std::uint64_t oldest_us,
+                       std::uint64_t max_age_us, double distance) const noexcept
+    {
         if (id >= m_entries.size() || !(m_affected & (std::uint32_t{1} << id))) {
             return false;
         }
@@ -52,7 +59,6 @@ public:
             || !std::isfinite(entry.masd_m) || entry.masd_m <= 0.0) {
             return false;
         }
-        const double distance = CpaGuardReturn::closest(position, velocity);
         return std::isfinite(distance) && distance > entry.masd_m;
     }
 

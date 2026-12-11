@@ -2698,10 +2698,12 @@ TEST(ManeuverSelectionWorker, UnifiedReturnChecksMixedExecutionAndRefreshesPeerV
 }
 
 static void compareDcpaInput(bool odometry, bool converging,
-                             cs::ManeuverSelectionWorkerOutput & result)
+                             cs::ManeuverSelectionWorkerOutput & result,
+                             bool held = false, bool fresh_command = true)
 {
     auto p = params();
     p.dcpa_use_odometry = odometry;
+    p.dcpa_use_execution_trajectory = held;
     p.dcpa_use_compensated_belief = !odometry;
     auto local = std::make_unique<cs::ManeuverSelectionWorker>(p);
     auto peer = std::make_unique<cs::ManeuverSelectionWorker>(params(1));
@@ -2731,18 +2733,31 @@ static void compareDcpaInput(bool odometry, bool converging,
     report.nominal_setpoint_timestamp_us = stamp;
     ASSERT_TRUE(local->pushRemoteDecision(1, report));
     ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(stamp)));
+    if (held) {
+        if (fresh_command) ASSERT_TRUE(local->pushPublishedSetpoint(publishedInput(stamp - 1000, 0)));
+        ASSERT_TRUE(local->pushPublishedSetpoint(publishedInput(stamp + 1000, 6)));
+    }
     if (odometry) {
-        ASSERT_TRUE(local->pushDcpaOdometry({0, stamp, {25,30,-100}, {20,0,0}, 0, true}));
+        ASSERT_TRUE(local->pushDcpaOdometry({0, stamp, {25,30,-100}, {20,0,0}, 0, true, {1,0,0,0}}));
         ASSERT_TRUE(local->pushDcpaOdometry({1, stamp, {125,30,-100},
-                                            {converging ? -20.F : 20.F,0,0}, 0, true}));
+                                            {converging ? -20.F : 20.F,0,0}, 0, true, {1,0,0,0}}));
     }
     auto state = beliefSnapshot(stamp, -3.04F, 0, 20, 0);
     state.timestamp_sample_us -= 152'000;
     result = pushBeliefAndProcess(*local, state);
     ASSERT_TRUE(result.has_decision);
     ASSERT_TRUE(result.decision.post_release_safe);
-    EXPECT_EQ(result.decision.cpa_clear, odometry && !converging);
-    EXPECT_EQ(result.decision.activation_just_ended, odometry && !converging);
+    EXPECT_EQ(result.decision.cpa_clear, odometry && !converging && fresh_command);
+    EXPECT_EQ(result.decision.activation_just_ended, odometry && !converging && fresh_command);
+}
+
+TEST(ManeuverSelectionWorker, FutureHeartbeatDoesNotHideCurrentExitCommand)
+{
+    cs::ManeuverSelectionWorkerOutput current, expired;
+    compareDcpaInput(true, false, current, true);
+    compareDcpaInput(true, false, expired, true, false);
+    EXPECT_TRUE(current.decision.cpa_clear);
+    EXPECT_FALSE(expired.decision.cpa_clear);
 }
 
 TEST(ManeuverSelectionWorker, OdometryChangesOnlyStageOneAndLeavesBeliefForecastIntact)

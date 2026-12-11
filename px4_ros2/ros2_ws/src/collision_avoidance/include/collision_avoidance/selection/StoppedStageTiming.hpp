@@ -67,6 +67,19 @@ struct StoppedStageTiming
     std::size_t pipeline_size{0}, belief_size{0};
     std::uint64_t pipeline_dropped{0}, belief_dropped{0};
 
+    struct ExecutionCheck {
+        std::uint64_t frame{}, command_stamp{};
+        const char * reason{};
+        int aircraft{};
+        double held_range{};
+    };
+    std::array<ExecutionCheck, belief_capacity> execution_checks{};
+    std::size_t execution_count{}, execution_dropped{};
+    void appendExecution(ExecutionCheck check) noexcept
+    {
+        if (execution_count < execution_checks.size()) execution_checks[execution_count++] = check;
+        else ++execution_dropped;
+    }
     std::array<EvaluationClockRecord, capacity> clock_records{};
     std::size_t clock_count{}, clock_dropped{};
     void appendClock(const EvaluationClockRecord & r) noexcept
@@ -140,6 +153,14 @@ struct StoppedStageTiming
         }
         out << "[stop-pipeline-end]," << vehicle << ',' << pipeline_size << ','
             << belief_size << '\n';
+        for (std::size_t i = 0; i < execution_count; ++i) {
+            const auto & e = execution_checks[i];
+            out << "[stop-execution-check]," << vehicle << ',' << e.frame << ',' << e.reason
+                << ',' << e.aircraft << ',' << e.command_stamp << ',' << e.held_range
+                << ",nan\n";  // Reserved column in the execution-check log format.
+        }
+        if (execution_count) out << "[stop-execution-check-end]," << vehicle << ','
+            << execution_count << ',' << execution_dropped << '\n';
         for (std::size_t i = 0; i < clock_count; ++i) {
             const auto & r = clock_records[i];
             out << "[stop-evaluation-clock]," << vehicle << ',' << r.scheduled_us << ','
