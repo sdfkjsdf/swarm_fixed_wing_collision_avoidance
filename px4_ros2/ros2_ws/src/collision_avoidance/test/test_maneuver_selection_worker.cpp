@@ -4197,7 +4197,7 @@ TEST(ManeuverSelectionWorker,
 }
 
 TEST(ManeuverSelectionWorker,
-    MatchingComponentPeerActivationEdgeActivatesLocallySafeParticipant)
+    MatchingPeerActivationCannotStartAvoidanceUntilOwnshipDetectsRisk)
 {
     constexpr std::uint64_t start = 15'500'000ULL;
     std::array<std::unique_ptr<cs::ManeuverSelectionWorker>, 2> workers;
@@ -4260,24 +4260,19 @@ TEST(ManeuverSelectionWorker,
     const auto coordinated_output = workers[1]->tryPopOutput();
     ASSERT_TRUE(coordinated_output);
     const auto & coordinated = *coordinated_output;
-    EXPECT_TRUE(coordinated.decision.activation_requested);
-    EXPECT_TRUE(coordinated.decision.activation_just_started);
+    EXPECT_GT(coordinated.decision.ad_m, 0.0);
+    EXPECT_FALSE(coordinated.decision.activation_requested);
+    EXPECT_FALSE(coordinated.decision.command_execution_requested);
+    EXPECT_FALSE(coordinated.decision.activation_just_started);
     EXPECT_EQ(coordinated.decision.local_activation_request_timestamp_us, 0U);
-    EXPECT_EQ(
-        coordinated.decision.ownship_candidate_id,
-        commits[1].decision.selected_candidate_ids[1]);
 
-    // Joining alone must not originate a request. A subsequent local unsafe
-    // pair must originate one, without changing the execution episode ID.
     const auto local_risk = pushGraphBeliefAndProcess(*workers[1],
         beliefSnapshot(start + 350'000, 5.0, 0.0, 20.0, 0.0));
-    ASSERT_TRUE(local_risk.decision.activation_requested);
     ASSERT_LT(local_risk.decision.ad_m, 0.0);
-    EXPECT_FALSE(local_risk.decision.activation_just_started);
-    EXPECT_EQ(local_risk.decision.activation_timestamp_us,
-              coordinated.decision.activation_timestamp_us);
-    EXPECT_EQ(local_risk.decision.local_activation_request_timestamp_us,
-              start + 350'000);
+    EXPECT_TRUE(local_risk.decision.activation_just_started);
+    EXPECT_TRUE(local_risk.decision.command_execution_requested);
+    EXPECT_EQ(local_risk.decision.activation_timestamp_us, start + 350'000);
+    EXPECT_EQ(local_risk.decision.local_activation_request_timestamp_us, start + 350'000);
     const auto still_unsafe = pushGraphBeliefAndProcess(*workers[1],
         beliefSnapshot(start + 400'000, 5.0, 0.0, 20.0, 0.0));
     ASSERT_TRUE(still_unsafe.decision.activation_requested);
@@ -4286,7 +4281,7 @@ TEST(ManeuverSelectionWorker,
               local_risk.decision.local_activation_request_timestamp_us);
 }
 
-static void verifyDeferredComponentActivation(
+static void verifyPeerReportsCannotActivate(
     bool peer_ended, bool lost_edge = false, bool late_active = false,
     bool stale = false, bool mismatched_tuple = false, bool peer_only = false,
     bool reordered_participation = false)
@@ -4371,104 +4366,62 @@ static void verifyDeferredComponentActivation(
     const auto coordinated = pushGraphBeliefAndProcess(
         *workers[1],
         beliefSnapshot(start + 350'000ULL, 500.0, 0.0, 20.0, 0.0));
-    const bool should_activate = !peer_ended && !stale && !mismatched_tuple && !peer_only;
-    EXPECT_EQ(coordinated.decision.activation_requested, should_activate);
-    EXPECT_EQ(coordinated.decision.activation_just_started, should_activate);
-    EXPECT_EQ(
-        coordinated.decision.ownship_candidate_id,
-        commits[1].decision.selected_candidate_ids[1]);
+    EXPECT_GT(coordinated.decision.ad_m, 0.0);
+    EXPECT_FALSE(coordinated.decision.command_execution_requested);
+    EXPECT_FALSE(coordinated.decision.activation_requested);
+    EXPECT_FALSE(coordinated.decision.activation_just_started);
+    EXPECT_EQ(coordinated.decision.local_activation_request_timestamp_us, 0U);
 
-    if (peer_only) {
-        EXPECT_GT(coordinated.decision.ad_m, 0.0);
-        EXPECT_EQ(coordinated.decision.local_activation_request_timestamp_us, 0U);
-    }
-    if (peer_ended || peer_only) {
-        return;
-    }
-
-    auto active = coordinated;
-    if (stale || mismatched_tuple) {
-        // A temporarily ineligible status must not consume the episode. A
-        // fresh matching heartbeat, without a new start edge, can still join.
-        heartbeat = matching_trigger;
-        heartbeat.activation_just_started = false;
-        heartbeat.proposal_timestamp_us = start + 400'000;
-        ++heartbeat.local_selection_epoch;
-        ASSERT_TRUE(workers[1]->pushRemoteDecision(0, heartbeat));
-        active = pushGraphBeliefAndProcess(
-            *workers[1], beliefSnapshot(start + 400'000, 500.0, 0.0, 20.0, 0.0));
-        ASSERT_TRUE(active.decision.activation_requested);
-        EXPECT_TRUE(active.decision.activation_just_started);
-    }
-
-    // Repeated active status is idempotent: it cannot restart the local
-    // episode or replace the already latched command.
-    ASSERT_TRUE(active.decision.activation_requested);
-    heartbeat.proposal_timestamp_us = start + 450'000;
+    heartbeat = matching_trigger;
+    heartbeat.activation_just_started = false;
+    heartbeat.proposal_timestamp_us = start + 400'000;
     ASSERT_TRUE(workers[1]->pushRemoteDecision(0, heartbeat));
     ASSERT_TRUE(workers[1]->pushRemoteDecision(0, heartbeat));
     const auto repeated = pushGraphBeliefAndProcess(
-        *workers[1], beliefSnapshot(start + 450'000, 500.0, 0.0, 20.0, 0.0));
-    EXPECT_TRUE(repeated.decision.activation_requested);
-    EXPECT_FALSE(repeated.decision.activation_just_started);
-    EXPECT_EQ(repeated.decision.activation_timestamp_us,
-              active.decision.activation_timestamp_us);
-    EXPECT_EQ(repeated.decision.ownship_candidate_id,
-              active.decision.ownship_candidate_id);
-    EXPECT_DOUBLE_EQ(repeated.decision.ownship_input.a_lat_cmd,
-                     active.decision.ownship_input.a_lat_cmd);
-    EXPECT_DOUBLE_EQ(repeated.decision.ownship_input.V_cmd,
-                     active.decision.ownship_input.V_cmd);
-    EXPECT_DOUBLE_EQ(repeated.decision.ownship_input.h_dot_cmd,
-                     active.decision.ownship_input.h_dot_cmd);
-    // NaN h_cmd selects vertical-speed control, not an invalid command.
-    if (std::isnan(active.decision.ownship_input.h_cmd)) {
-        EXPECT_TRUE(std::isnan(repeated.decision.ownship_input.h_cmd));
-    } else {
-        EXPECT_DOUBLE_EQ(repeated.decision.ownship_input.h_cmd,
-                         active.decision.ownship_input.h_cmd);
-    }
+        *workers[1], beliefSnapshot(start + 400'000, 500.0, 0.0, 20.0, 0.0));
+    EXPECT_FALSE(repeated.decision.activation_requested);
+    EXPECT_FALSE(repeated.decision.command_execution_requested);
 }
 
 TEST(ManeuverSelectionWorker,
-    ComponentActivationEdgeSurvivesInvalidSampleAndHeartbeat)
+    PeerActivationCannotStartAfterInvalidSampleAndHeartbeat)
 {
-    verifyDeferredComponentActivation(false);
+    verifyPeerReportsCannotActivate(false);
 }
 
 TEST(ManeuverSelectionWorker,
     EndedPeerActivationIsNotReplayedAfterInputRecovery)
 {
-    verifyDeferredComponentActivation(true);
+    verifyPeerReportsCannotActivate(true);
 }
 
-TEST(ManeuverSelectionWorker, ComponentActivationRecoveredFromHeartbeatWithoutEdge)
+TEST(ManeuverSelectionWorker, PeerHeartbeatWithoutStartEdgeCannotActivate)
 {
-    verifyDeferredComponentActivation(false, true);
+    verifyPeerReportsCannotActivate(false, true);
 }
 
 TEST(ManeuverSelectionWorker, PeerParticipationIsNotAnOriginatingRequest)
 {
-    verifyDeferredComponentActivation(false, false, false, false, false, true);
+    verifyPeerReportsCannotActivate(false, false, false, false, false, true);
 }
 
-TEST(ManeuverSelectionWorker, ReorderedParticipationDoesNotEraseOriginatingRequest)
+TEST(ManeuverSelectionWorker, ReorderedPeerReportsCannotActivate)
 {
-    verifyDeferredComponentActivation(false, false, false, false, false, false, true);
+    verifyPeerReportsCannotActivate(false, false, false, false, false, false, true);
 }
 
 TEST(ManeuverSelectionWorker, EndedComponentEpisodeRejectsLateDuplicateStart)
 {
-    verifyDeferredComponentActivation(true, false, true);
+    verifyPeerReportsCannotActivate(true, false, true);
 }
 
-TEST(ManeuverSelectionWorker, ComponentActivationRequiresFreshStatusAndAgreedTuple)
+TEST(ManeuverSelectionWorker, StaleAndMismatchedPeerReportsCannotActivate)
 {
-    verifyDeferredComponentActivation(false, false, false, true);
-    verifyDeferredComponentActivation(false, false, false, false, true);
+    verifyPeerReportsCannotActivate(false, false, false, true);
+    verifyPeerReportsCannotActivate(false, false, false, false, true);
 }
 
-TEST(ManeuverSelectionWorker, ComponentEpisodeSurvivesLocalCommitInEitherArrivalOrder)
+TEST(ManeuverSelectionWorker, LocalCommitDoesNotAcceptPeerActivationInEitherArrivalOrder)
 {
     for (bool start_after_commit : {false, true}) {
         SCOPED_TRACE(start_after_commit);
@@ -4516,7 +4469,7 @@ TEST(ManeuverSelectionWorker, ComponentEpisodeSurvivesLocalCommitInEitherArrival
         }
         heartbeat.activation_requested = true;
         heartbeat.command_execution_requested = true;
-        heartbeat.activation_just_started = false; // periodic status suffices
+        heartbeat.activation_just_started = false;
         heartbeat.activation_timestamp_us = start + 450'000;
         heartbeat.local_activation_request_timestamp_us = start + 450'000;
         ASSERT_TRUE(workers[1]->pushRemoteDecision(0, heartbeat));
@@ -4525,63 +4478,13 @@ TEST(ManeuverSelectionWorker, ComponentEpisodeSurvivesLocalCommitInEitherArrival
             const auto result = workers[1]->tryPopOutput();
             ASSERT_TRUE(result.has_value());
             EXPECT_EQ(result->decision.local_selection_epoch, new_epoch);
-            EXPECT_TRUE(result->decision.activation_requested);
+            EXPECT_FALSE(result->decision.activation_requested);
         } else {
             const auto result = pushGraphBeliefAndProcess(*workers[1],
                 beliefSnapshot(start + 550'000, 500.0, 0.0, 20.0, 0.0));
             EXPECT_EQ(result.decision.local_selection_epoch, new_epoch);
-            EXPECT_TRUE(result.decision.activation_requested);
+            EXPECT_FALSE(result.decision.activation_requested);
         }
-        // A component request needs a subsequent observation of its
-        // originator, even when the receiver did not originate a local risk.
-        const auto observed = pushGraphBeliefAndProcess(*workers[0],
-            beliefSnapshot(start + 600'000, 0.0, 0.0, 20.0, 0.0));
-        ASSERT_GT(observed.intent_packet_count, 0U);
-        for (std::size_t k = 0; k < observed.intent_packet_count; ++k)
-            ASSERT_TRUE(workers[1]->pushRemoteIntent(0, observed.intent_packets[k]));
-        heartbeat.post_release_evaluated = true;
-        heartbeat.post_release_safe = true;
-        heartbeat.post_release_evaluation_timestamp_us = start + 600'000;
-        heartbeat.proposal_timestamp_us = start + 600'000;
-        heartbeat.nominal_setpoint_timestamp_us = start + 600'000;
-        heartbeat.nominal_setpoint_available = true;
-        heartbeat.nominal_ground_speed_command_mps = 20.0;
-        heartbeat.nominal_altitude_command_m = 100.0;
-        heartbeat.nominal_lateral_acceleration_mps2 = 0.0;
-        ASSERT_TRUE(workers[1]->pushNominalSetpoint(nominalSnapshot(start + 600'000)));
-        ASSERT_TRUE(workers[1]->pushRemoteDecision(0, heartbeat));
-        const auto released = pushGraphBeliefAndProcess(*workers[1],
-            beliefSnapshot(start + 600'000, 500.0, 0.0, 22.0, 0.0));
-        ASSERT_FALSE(released.decision.activation_requested)
-            << " post=" << released.decision.post_release_evaluated
-            << "," << released.decision.post_release_safe
-            << " peer=" << released.decision.post_release_peer_confirmed
-            << " AD=" << released.decision.ad_m;
-        ASSERT_TRUE(released.decision.activation_just_ended);
-        ASSERT_TRUE(workers[1]->pushRemoteDecision(0, heartbeat));
-        const auto duplicate = pushGraphBeliefAndProcess(*workers[1],
-            beliefSnapshot(start + 650'000, 500.0, 0.0, 22.0, 0.0));
-        EXPECT_FALSE(duplicate.decision.activation_requested);
-        // A later execution start caused by joining another peer is not a
-        // fresh risk request. This used to reopen the released local episode.
-        heartbeat.activation_timestamp_us = start + 650'000;
-        heartbeat.local_activation_request_timestamp_us = 0;
-        heartbeat.proposal_timestamp_us = start + 650'000;
-        ASSERT_TRUE(workers[1]->pushRemoteDecision(0, heartbeat));
-        const auto participation = pushGraphBeliefAndProcess(*workers[1],
-            beliefSnapshot(start + 700'000, 500.0, 0.0, 22.0, 0.0));
-        EXPECT_FALSE(participation.decision.activation_requested);
-        EXPECT_GT(participation.decision.ad_m, 0.0);
-        // A genuinely new episode is still eligible after release; this is
-        // not a fixed cooldown or a permanent inhibit.
-        // The participant can itself detect risk without restarting execution.
-        heartbeat.local_activation_request_timestamp_us = start + 700'000;
-        heartbeat.proposal_timestamp_us = start + 700'000;
-        ASSERT_TRUE(workers[1]->pushRemoteDecision(0, heartbeat));
-        const auto next_episode = pushGraphBeliefAndProcess(*workers[1],
-            beliefSnapshot(start + 750'000, 500.0, 0.0, 22.0, 0.0));
-        EXPECT_TRUE(next_episode.decision.activation_requested);
-        EXPECT_TRUE(next_episode.decision.activation_just_started);
     }
 }
 

@@ -44,11 +44,8 @@ ManeuverActivationStatus ManeuverActivationController::update(
     }
 
     // Release does not add a cooldown or change the strict AD activation rule.
-    const bool local_ad_trigger = std::isfinite(sample.minimum_ad_m)
-        && sample.minimum_ad_m < 0.0 && sample.unsafe_threat_mask != 0U;
-    if (!sample.allow_new_activation || !sample.valid
-        || (!local_ad_trigger && !sample.coordinated_activation_requested)
-        || sample.unsafe_threat_mask == 0U) {
+    if (!sample.allow_new_activation || !sample.valid || sample.unsafe_threat_mask == 0U
+        || !std::isfinite(sample.minimum_ad_m) || sample.minimum_ad_m >= 0.0) {
         return m_status;
     }
 

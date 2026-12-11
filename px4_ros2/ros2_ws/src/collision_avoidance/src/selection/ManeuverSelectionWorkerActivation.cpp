@@ -1245,26 +1245,11 @@ void ManeuverSelectionWorker::updateActivationState(
         && sample.allow_new_activation && std::isfinite(sample.minimum_ad_m)
         && sample.minimum_ad_m < 0.0 && sample.unsafe_threat_mask != 0U;
 
-    // Preserve actual threats and request originators before expanding the
-    // execution mask to include all members of the coordinated component.
+    // Peer requests inform an active return assessment. Entry uses the
+    // ownship pair evaluations and its formation gate.
     const auto component_mask = selectedComponentMemberMask(activation_ownship_index);
     const auto requests = selectedComponentActivationRequests(component_mask);
     const auto affected = sample.unsafe_threat_mask | requests;
-    if (!activation_before_rollup.active && m_selected_component_graph) {
-        const std::size_t ownship_index = activation_ownship_index;
-        const std::uint32_t ownship_bit = std::uint32_t{1} << ownship_index;
-        const bool peer_component_trigger = requests != 0U;
-        if (local_activation_trigger || peer_component_trigger) {
-            sample.coordinated_activation_requested = true;
-            sample.unsafe_threat_mask |= component_mask & ~ownship_bit;
-            // A legitimate trigger from another member of the committed
-            // component must not be vetoed by this node having no local unsafe
-            // pair. Formation filtering has already been applied at the source.
-            if (peer_component_trigger) {
-                sample.allow_new_activation = true;
-            }
-        }
-    }
     if (post_release_evaluation.valid) {
         decision.post_release_evaluated = true;
         decision.post_release_safe = nominal_safe;
@@ -1302,8 +1287,7 @@ void ManeuverSelectionWorker::updateActivationState(
         r.revision = r.active ? previous_status.latched_candidate_input_revision : 0;
         if (!sample.valid) r.faults |= DependencyReturn::InvalidExecution;
         if (!post_release_evaluation.valid) r.faults |= DependencyReturn::InvalidNominal;
-        if (local_activation_trigger || sample.coordinated_activation_requested
-            || (sample.valid && sample.minimum_ad_m < 0.0)) r.faults |= DependencyReturn::Risk;
+        if (sample.valid && sample.minimum_ad_m < 0.0) r.faults |= DependencyReturn::Risk;
         if (r.active && !r.faults) {
             ManeuverActivationSample after;
             ManeuverSelectionDecision scratch;
@@ -1338,8 +1322,7 @@ void ManeuverSelectionWorker::updateActivationState(
         m_safe_rejoin_active = previous_status.active && !r.released;
     } else if (m_params.joint_return_enabled) {
         const bool active = previous_status.active;
-        const bool risk = local_activation_trigger || sample.coordinated_activation_requested
-            || (sample.valid && sample.minimum_ad_m < 0.0);
+        const bool risk = sample.valid && sample.minimum_ad_m < 0.0;
         bool ready = sample.valid && !risk && nominal_safe;
         if (active && ready) {
             ManeuverActivationSample after;
@@ -1410,9 +1393,7 @@ void ManeuverSelectionWorker::updateActivationState(
     }
     if (status.active && local_activation_trigger
         && m_local_activation_request_timestamp_us == 0) {
-        // Originate once, including when a peer-only participant later
-        // encounters a local unsafe pair. Never relay a peer's request as a
-        // fresh one, nor refresh this token on heartbeats or maneuver changes.
+        // Publish the local activation once per episode.
         m_local_activation_request_timestamp_us = now_us;
     }
     if (m_params.dependency_return_enabled) {

@@ -76,20 +76,21 @@ TEST(ManeuverActivationController, FormationInhibitBlocksOnlyNewActivation)
     EXPECT_TRUE(controller.update(release).just_deactivated);
 }
 
-TEST(ManeuverActivationController, CoordinatedTriggerStillNeedsValidInputAndThreat)
+TEST(ManeuverActivationController, NewActivationRequiresLocalNegativeAdAndValidThreat)
 {
     cs::ManeuverActivationController controller;
-    auto coordinated = sample(2'400'000, 5.0, 6);
-    coordinated.coordinated_activation_requested = true;
-    coordinated.unsafe_threat_mask = 0;
-    EXPECT_FALSE(controller.update(coordinated).active);
-    coordinated.unsafe_threat_mask = 2;
-    coordinated.valid = false;
-    EXPECT_FALSE(controller.update(coordinated).active);
-    coordinated.valid = true;
-    const auto status = controller.update(coordinated);
-    ASSERT_TRUE(status.active);
-    EXPECT_TRUE(status.just_activated);
+    auto risk = sample(2'400'000, -1.0, 6);
+    risk.unsafe_threat_mask = 0;
+    EXPECT_FALSE(controller.update(risk).active);
+    risk.unsafe_threat_mask = 2;
+    risk.valid = false;
+    EXPECT_FALSE(controller.update(risk).active);
+    risk.valid = true;
+    risk.minimum_ad_m = 0.0;
+    EXPECT_FALSE(controller.update(risk).active);
+    risk.minimum_ad_m = -1.0;
+    const auto status = controller.update(risk);
+    ASSERT_TRUE(status.just_activated);
     EXPECT_EQ(status.latched_candidate_id, 6U);
 }
 

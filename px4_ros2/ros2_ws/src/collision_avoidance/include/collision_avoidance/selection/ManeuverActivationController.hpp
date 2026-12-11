@@ -36,11 +36,6 @@ struct ManeuverActivationSample
     // Formation discrimination may inhibit only a new activation. It never
     // terminates or resets an already active avoidance episode.
     bool allow_new_activation{true};
-    // A peer in the same committed interaction-graph component observed the
-    // AD activation boundary. This closes the contract between a jointly
-    // evaluated component tuple and its execution without changing the legacy
-    // local-AD trigger when the interaction graph is disabled.
-    bool coordinated_activation_requested{false};
     // Permission from the selected return policy. A local CPA guard
     // must restart its dwell if the active command changes.
     bool cpa_guard{false};
