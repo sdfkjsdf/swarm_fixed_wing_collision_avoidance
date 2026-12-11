@@ -88,7 +88,7 @@ orbit_case=false
 layout_pattern=disk
 case "${TRAFFIC_PATTERN}" in
     leader_follower_orbit) orbit_case=true ;;
-    leader_follower_sweep) orbit_case=true; layout_pattern=parallel_sweep ;;
+    leader_follower_sweep) orbit_case=true; layout_pattern=${SWEEP_LAYOUT_PATTERN:-parallel_sweep} ;;
     leader_follower_departure) orbit_case=true; layout_pattern=diverging_departure ;;
     leader_follower_three_lap) orbit_case=true; layout_pattern=three_lap_inbound ;;
 esac

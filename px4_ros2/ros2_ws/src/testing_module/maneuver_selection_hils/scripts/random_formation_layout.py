@@ -20,6 +20,9 @@ PROTOCOL = "standard_vtol_random_xy_v1"
 
 
 SWEEP = "parallel_sweep"
+EAST_SWEEP = "eastbound_sweep"
+# East/north launch positions digitized from the mission diagram (metres, aircraft 0–4).
+DIAGRAM_START = ((-160., -752.), (-125., -360.), (230., 0.), (-240., 340.), (115., 820.))
 COURSE = math.radians(35.)
 GAP = (310., 365.)
 INBOUND = "three_lap_inbound"
@@ -29,6 +32,10 @@ INBOUND_RANGE = (6800., 7800.)
 
 
 def protocol_metadata(pattern="disk"):
+    if pattern == EAST_SWEEP:
+        return dict(protocol="eastbound_sweep_v1", diagram_east_north_m=[list(p) for p in DIAGRAM_START],
+                    diagram_to_gazebo_m=[CENTER[0]-DIAGRAM_START[0][0], CENTER[1]-DIAGRAM_START[0][1]],
+                    spawn_z_m=HEIGHT, course_rad=math.pi/2)
     if pattern == SWEEP:
         return dict(protocol="parallel_sweep_v1", leader_east_north_m=list(CENTER),
                     adjacent_east_gap_m=list(GAP), spawn_z_m=HEIGHT,
@@ -127,7 +134,8 @@ def sweep_case(seed, case_id):
 def make_plan(first_seed, count, pattern="disk"):
     if count < 1:
         raise ValueError("count must be positive")
-    draw = {"disk": make_case, INBOUND: inbound_case, OUTWARD: outward_case, SWEEP: sweep_case}[pattern]
+    draw = {"disk": make_case, INBOUND: inbound_case, OUTWARD: outward_case, SWEEP: sweep_case,
+            EAST_SWEEP: east_sweep_case}[pattern]
     return {**protocol_metadata(pattern), "cases": [draw(first_seed+i, i+1) for i in range(count)]}
 
 
@@ -135,6 +143,14 @@ def save_json(path, obj):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(obj, stream, ensure_ascii=False, indent=2, allow_nan=False)
         stream.write("\n")
+
+
+def east_sweep_case(seed, case_id):
+    # Keep the leader at the sweep controller's map anchor. This is a translation only.
+    dx, dy = protocol_metadata(EAST_SWEEP)["diagram_to_gazebo_m"]
+    points = [[east+dx, north+dy] for east, north in DIAGRAM_START]
+    return dict(case_id=case_id, seed=seed, east_north_m=points, courses_rad=[math.pi/2]*5,
+                spawn_min_distance_m=round(min_distance(points), 6))
 
 
 def prepare(plan, case_id, output, pattern="disk"):
@@ -151,7 +167,10 @@ def prepare(plan, case_id, output, pattern="disk"):
             or round(min_distance(points), 6) != case["spawn_min_distance_m"]):
         raise ValueError("invalid initial positions or separation")
     radii = [math.dist(p,CENTER) for p in points]
-    if pattern == SWEEP:
+    if pattern == EAST_SWEEP:
+        if case != east_sweep_case(case["seed"], case_id):
+            raise ValueError("invalid eastbound sweep layout or headings")
+    elif pattern == SWEEP:
         if min_distance(points) < 300. or case != sweep_case(case["seed"], case_id):
             raise ValueError("invalid parallel sweep layout or headings")
     elif pattern == INBOUND:
@@ -171,11 +190,11 @@ def prepare(plan, case_id, output, pattern="disk"):
         f"px4_{i}": dict(x=float(x), y=float(y), z=HEIGHT) for i, (x, y) in enumerate(points)}}
     coord = yaml.safe_load((CONFIG / "coordinate_point_convergence.yaml").read_text())
     ros = coord["coordinate_transformer_node"]["ros__parameters"]
-    if pattern in (OUTWARD, SWEEP):
+    if pattern in (OUTWARD, SWEEP, EAST_SWEEP):
         # Gazebo uses counterclockwise yaw from east. PX4 courses run clockwise from north.
         for i, course in enumerate(case["courses_rad"]):
             spawn["spawn_positions"][f"px4_{i}"]["yaw"] = round(math.pi/2 - course, 7)
-    if pattern in (INBOUND, OUTWARD, SWEEP):
+    if pattern in (INBOUND, OUTWARD, SWEEP, EAST_SWEEP):
         ros["transform_mode"] = "px4_map_reference"
     for axis in "xyz":
         ros["spawn_offset_"+axis] = [p[axis] for p in spawn["spawn_positions"].values()]
@@ -199,7 +218,7 @@ def main():
     use.add_argument("--case", type=int, required=True)
     use.add_argument("--output", type=Path, required=True)
     for cmd in (create,use):
-        cmd.add_argument("--pattern",choices=("disk",INBOUND,OUTWARD,SWEEP),default="disk")
+        cmd.add_argument("--pattern",choices=("disk",INBOUND,OUTWARD,SWEEP,EAST_SWEEP),default="disk")
     args = parser.parse_args()
     try:
         if args.action == "plan":

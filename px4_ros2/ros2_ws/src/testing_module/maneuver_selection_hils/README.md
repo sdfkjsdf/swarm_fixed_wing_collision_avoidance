@@ -625,6 +625,16 @@ sequence and the actual time within formation tolerance in each segment.
 
 ### Parallel departure, simultaneous rendezvous and ellipse
 
+Set `LEADER_FOLLOWER_SCENARIO=eastbound_sweep` to replay the eastbound
+departure in the mission diagram. The five digitized east/north positions
+in metres are (−160, −752), (−125, −360), (230, 0), (−240, 340) and
+(115, 820), in vehicle ID order. The layout translates every position by
+(460, 1052) m into the sweep controller's Gazebo map. The closest initial
+pair is 393.6 m apart. All five Gazebo body headings and PX4 course commands
+point east. The subsequent flight uses the existing sweep guidance and
+formation confirmation logic. The bench policy can set
+`sweep_entry_distance_m` and `sweep_slot_step_m`.
+
 Use `LEADER_FOLLOWER_SCENARIO=sweep` for the five-vehicle simulation.
 This option leaves the three-lap and diverging-departure missions available.
 From the built ROS workspace, with the local PX4/Gazebo test bench idle:

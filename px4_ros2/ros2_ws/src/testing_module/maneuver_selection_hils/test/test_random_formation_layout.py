@@ -10,6 +10,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import random_formation_layout as layout
 
 
+def test_eastbound_sweep_preserves_diagram_geometry(tmp_path):
+    plan = layout.make_plan(20261209, 1, layout.EAST_SWEEP)
+    out = tmp_path / "east"
+    layout.prepare(plan, 1, out, layout.EAST_SWEEP)
+    case = json.loads((out / "case.json").read_text())
+    assert case["east_north_m"][0] == list(layout.CENTER)
+    assert case["spawn_min_distance_m"] == pytest.approx(393.56, abs=.01)
+    spawn = yaml.safe_load((out / "spawn.yaml").read_text())["spawn_positions"]
+    params = yaml.safe_load((out / "coordinate.yaml").read_text())["coordinate_transformer_node"]["ros__parameters"]
+    for i, (east, north) in enumerate(layout.DIAGRAM_START):
+        p = spawn[f"px4_{i}"]
+        assert [p["x"]-460., p["y"]-1052.] == [east, north]
+        assert [params["spawn_offset_x"][i], params["spawn_offset_y"][i]] == [p["x"], p["y"]]
+        assert p["yaw"] == 0 and case["courses_rad"][i] == math.pi / 2
+
+
 def test_replay_and_sampling():
     cases = layout.make_plan(20261127, 30)["cases"]
     assert cases == layout.make_plan(20261127, 30)["cases"]

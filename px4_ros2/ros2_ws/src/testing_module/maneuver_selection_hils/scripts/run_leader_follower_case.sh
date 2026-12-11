@@ -6,7 +6,12 @@ unset DISPLAY
 export GAZEBO_MODEL_DATABASE_URI=""
 
 case "${LEADER_FOLLOWER_SCENARIO:-three_lap}" in
-    sweep)
+    sweep|eastbound_sweep)
+        if [[ "${LEADER_FOLLOWER_SCENARIO}" == eastbound_sweep ]]; then
+            export SWEEP_LAYOUT_PATTERN=eastbound_sweep
+        else
+            export SWEEP_LAYOUT_PATTERN=parallel_sweep
+        fi
         export TRAFFIC_PATTERN=leader_follower_sweep
         export GAZEBO_SEED=${GAZEBO_SEED:-$(python3 -c 'import secrets; print(secrets.randbits(31))')}
         default_duration=1200
@@ -30,7 +35,7 @@ case "${LEADER_FOLLOWER_SCENARIO:-three_lap}" in
         export TRAFFIC_PATTERN=leader_follower GAZEBO_SEED=${GAZEBO_SEED:-21301}
         default_duration=130
         ;;
-    *) echo "LEADER_FOLLOWER_SCENARIO must be sweep, departure, three_lap, orbit or straight" >&2; exit 2 ;;
+    *) echo "LEADER_FOLLOWER_SCENARIO must be sweep, eastbound_sweep, departure, three_lap, orbit or straight" >&2; exit 2 ;;
 esac
 export RUN_DURATION_SECONDS=${RUN_DURATION_SECONDS:-$default_duration}
 export RUN_ID=${RUN_ID:-${TRAFFIC_PATTERN}_${1:-avoidance}_$(date +%Y%m%d_%H%M%S)}
