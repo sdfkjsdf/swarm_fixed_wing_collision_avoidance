@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from trajectory_intent_records import iter_candidate_intents
+from trajectory_intent_records import iter_candidate_intents, observation_timestamp
 
 
 def batch(count=7):
@@ -36,6 +36,12 @@ class CandidateRecordsTest(unittest.TestCase):
             self.assertFalse(hasattr(record, 'safe_rejoin_requested'))
             for field, value in vars(message.candidates[i]).items():
                 self.assertIs(getattr(record, field), value)
+
+    def test_planned_curve_has_distinct_observation_and_origin(self):
+        plan = SimpleNamespace(library=batch(), live=SimpleNamespace(source_timestamp_us=100))
+        for record in iter_candidate_intents(plan):
+            self.assertEqual(observation_timestamp(record), 100)
+            self.assertEqual(record.source_timestamp_us, 123)
 
     def test_ignores_unused_fixed_capacity_slots(self):
         message = batch(3)

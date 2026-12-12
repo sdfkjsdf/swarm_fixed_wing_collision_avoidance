@@ -283,6 +283,7 @@ bool TrajectoryIntentReceiver::receive(
     }
 
     ReceivedTrajectoryIntent candidate_received{};
+    candidate_received.planning_observation_us = packet.planning_observation_us;
     candidate_received.source_timestamp_us = packet.source_timestamp_us;
     candidate_received.selection_epoch = packet.selection_epoch;
     candidate_received.candidate_id = packet.candidate_id;
@@ -320,16 +321,21 @@ bool TrajectoryIntentReceiver::executionStateAt(
     PredictState & state,
     PredictStateCovariance & covariance) const
 {
-    if (timestamp_us < intent.source_timestamp_us) {
-        return false;
-    }
-    auto aligned_state = intent.cone.front().mean;
-    auto aligned_covariance = intent.cone.front().state_covariance;
-    if (timestamp_us != intent.source_timestamp_us) {
-        if (!intent.source_execution_input_available
+    return executionStateAt(TrajectoryExecutionSample::from(intent), timestamp_us, state, covariance);
+}
+
+bool TrajectoryIntentReceiver::executionStateAt(
+    const TrajectoryExecutionSample & sample, std::uint64_t timestamp_us,
+    PredictState & state, PredictStateCovariance & covariance) const
+{
+    if (timestamp_us < sample.source_timestamp_us) return false;
+    auto aligned_state = sample.state;
+    auto aligned_covariance = sample.covariance;
+    if (timestamp_us != sample.source_timestamp_us) {
+        if (!sample.input_available
             || !m_uncertainty.compensateFusionHorizonDelay(
-                m_predictor, intent.source_execution_input,
-                static_cast<float>(timestamp_us - intent.source_timestamp_us) * 1e-6F,
+                m_predictor, sample.input,
+                static_cast<float>(timestamp_us - sample.source_timestamp_us) * 1e-6F,
                 aligned_state, aligned_covariance)) {
             return false;
         }

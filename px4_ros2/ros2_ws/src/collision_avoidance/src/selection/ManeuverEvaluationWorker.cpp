@@ -54,6 +54,7 @@ ManeuverEvaluationWorker::ManeuverEvaluationWorker(
   m_stale_timeout_s(evaluator.stale_timeout_s),
   m_evaluation_candidates(graph.enabled
       ? std::make_unique<MultiAircraftExhaustiveCandidateIntentSets>() : nullptr),
+  m_previous_plan_certifications(graph.enabled ? std::make_unique<PairwiseAdCertificationSet>() : nullptr),
   m_task(std::make_unique<ManeuverEvaluationTask>())
 {
 }
@@ -75,11 +76,14 @@ void ManeuverEvaluationWorker::stop()
     m_requests.try_pop();
     m_results.try_pop();
     m_in_flight = false;
+    m_previous_plan_sources.fill(0);
 }
 
 ManeuverEvaluationRequest * ManeuverEvaluationWorker::beginRequest() noexcept
 {
-    return m_in_flight ? nullptr : &m_task->request;
+    if (m_in_flight) return nullptr;
+    m_task->request.execution_updates.fill({});
+    return &m_task->request;
 }
 
 void ManeuverEvaluationWorker::submit() noexcept
@@ -214,7 +218,8 @@ void ManeuverEvaluationWorker::evaluateGraph()
     // source state/P under the reported held control, then start every candidate
     // at the evaluation timestamp. Do this once per library, not per pair.
     // No added application delay or distance margin is introduced here.
-    if (!rebuildGraphLibraryAtEvaluationTime()) {
+    const bool prospective = request.candidates[0][0].planning_observation_us != 0;
+    if (!prospective && !rebuildGraphLibraryAtEvaluationTime()) {
         diagnostics.graph.status = InteractionGraphStatus::InvalidCertification;
         diagnostics.graph.evaluation_timestamp_us = now_us;
         diagnostics.graph.selection_epoch = request.epoch;
@@ -225,7 +230,19 @@ void ManeuverEvaluationWorker::evaluateGraph()
                 Clock::now() - total_start).count());
         return;
     }
-    const auto & certified_candidate_sets = *m_evaluation_candidates;
+    const auto & certified_candidate_sets = prospective ? request.candidates : *m_evaluation_candidates;
+    std::uint32_t unchanged = 0;
+    if (prospective) {
+        for (std::size_t i = 0; i < aircraft_count; ++i) {
+            const auto & set = certified_candidate_sets[i];
+            const auto observation = set[0].planning_observation_us;
+            if (!observation || observation >= now_us || request.counts[i] != set.size()
+                || std::any_of(set.begin(), set.end(), [&](const auto & candidate) {
+                    return candidate.source_timestamp_us != now_us || candidate.planning_observation_us != observation;
+                })) return;
+            if (m_previous_plan_sources[i] == observation) unchanged |= 1U << i;
+        }
+    }
 
     auto & certifications = m_task->result.certifications;
     if (!m_pairwise.evaluate(
@@ -235,7 +252,7 @@ void ManeuverEvaluationWorker::evaluateGraph()
             m_graph_params.ad_masd_config_version,
             certified_candidate_sets,
             aircraft_count,
-            certifications)) {
+            certifications, prospective ? m_previous_plan_certifications.get() : nullptr, unchanged)) {
         certifications.valid = false;
         diagnostics.graph.status =
             InteractionGraphStatus::InvalidCertification;
@@ -250,6 +267,11 @@ void ManeuverEvaluationWorker::evaluateGraph()
 
         return;
     }
+    if (prospective) {
+        *m_previous_plan_certifications = certifications;
+        for (std::size_t i = 0; i < aircraft_count; ++i)
+            m_previous_plan_sources[i] = certified_candidate_sets[i][0].planning_observation_us;
+    }
     const PairwiseAdCertificationSet & certified_pairs = certifications;
 
     diagnostics.graph = m_graph_builder.build(certified_pairs);
@@ -257,7 +279,10 @@ void ManeuverEvaluationWorker::evaluateGraph()
     // analysis), not the start time of our private derived rollout.
     for (std::size_t aircraft = 0; aircraft < aircraft_count; ++aircraft)
         diagnostics.graph.source_timestamps_us[aircraft] =
-            request.candidates[aircraft][0].source_timestamp_us;
+            request.execution_updates[aircraft].source_timestamp_us
+                ? request.execution_updates[aircraft].source_timestamp_us
+                : prospective ? request.candidates[aircraft][0].planning_observation_us
+                              : request.candidates[aircraft][0].source_timestamp_us;
     if (!diagnostics.graph.valid()) {
         diagnostics.status = InteractionGraphEvaluationStatus::GraphInvalid;
         diagnostics.total_evaluation_time_ns = static_cast<std::uint64_t>(
@@ -399,7 +424,10 @@ bool ManeuverEvaluationWorker::rebuildGraphLibraryAtEvaluationTime()
             || request.counts[aircraft] != kExhaustiveCandidatesPerAircraft) return false;
         estimation::PredictState state;
         estimation::PredictStateCovariance covariance;
-        if (!m_receiver.executionStateAt(source, request.timestamp_us, state, covariance))
+        const auto & update = request.execution_updates[aircraft];
+        const auto sample = update.source_timestamp_us ? update : estimation::TrajectoryExecutionSample::from(source);
+        if (sample.source_timestamp_us < source.source_timestamp_us
+            || !m_receiver.executionStateAt(sample, request.timestamp_us, state, covariance))
             return false; // Missing actual-input metadata cannot certify an aged library.
         for (std::size_t slot = 0; slot < kExhaustiveCandidatesPerAircraft; ++slot) {
             const auto & original = originals[slot];

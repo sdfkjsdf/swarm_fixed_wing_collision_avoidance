@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -37,6 +38,11 @@ enum class CandidateSetKind : std::uint8_t
     V4SafeControl = 1,
 };
 
+enum class SelectedManeuverState : std::uint8_t
+{
+    Unconfirmed, Standby, Avoiding, Recovering
+};
+
 struct ManeuverCandidateTable
 {
     std::array<PredictInput, kManeuverCandidateCount> inputs{};
@@ -54,6 +60,8 @@ ManeuverCandidateTable makeLevelTurnCandidateTable(
    actual input is dynamic and therefore travels with the compact mean. */
 struct TrajectoryIntentPacket
 {
+    // On prospective candidates source_timestamp_us is the curve origin.
+    std::uint64_t planning_observation_us{0};
     std::uint64_t source_timestamp_us{0};
     std::uint64_t selection_epoch{0};
     std::array<float, kPredictStateDimension> initial_state{};
@@ -63,6 +71,7 @@ struct TrajectoryIntentPacket
     TrajectorySample compressed_mean{};
     std::uint8_t candidate_id{
         static_cast<std::uint8_t>(ManeuverCandidateId::RollZero)};
+    SelectedManeuverState selected_state{SelectedManeuverState::Unconfirmed};
     // Shared metadata for one (selection epoch, source timestamp) set.
     std::uint8_t candidate_set_size{1};
     CandidateSetKind candidate_set_kind{CandidateSetKind::LegacyRoll};
@@ -80,6 +89,8 @@ static_assert(std::is_trivially_copyable_v<TrajectoryIntentPacket>);
 
 struct ReceivedTrajectoryIntent
 {
+    // On prospective candidates source_timestamp_us is the curve origin.
+    std::uint64_t planning_observation_us{0};
     std::uint64_t source_timestamp_us{0};
     std::uint64_t selection_epoch{0};
     std::uint8_t candidate_id{0};
@@ -91,6 +102,29 @@ struct ReceivedTrajectoryIntent
     bool source_execution_input_available{false};
     PredictionMeanTrajectory reconstructed_mean{};
     TrajectoryCone cone{};
+};
+
+inline bool sameInput(const PredictInput &a, const PredictInput &b)
+{
+    return a.V_cmd == b.V_cmd && a.h_dot_cmd == b.h_dot_cmd && a.a_lat_cmd == b.a_lat_cmd
+        && (a.h_cmd == b.h_cmd || (std::isnan(a.h_cmd) && std::isnan(b.h_cmd)));
+}
+
+// State and executed input shared by all candidates in one source publication.
+struct TrajectoryExecutionSample
+{
+    std::uint64_t source_timestamp_us{};
+    PredictState state{};
+    PredictStateCovariance covariance{};
+    PredictInput input{};
+    bool input_available{};
+
+    static TrajectoryExecutionSample from(const ReceivedTrajectoryIntent & intent) noexcept
+    {
+        return {intent.source_timestamp_us, intent.cone.front().mean,
+            intent.cone.front().state_covariance, intent.source_execution_input,
+            intent.source_execution_input_available};
+    }
 };
 
 /* A-side module: legacy callers may resolve an ID through the fixed table;
@@ -141,6 +175,9 @@ public:
     // Extrapolate the source state/covariance under the reported held control
     // before starting a new hypothetical maneuver. Unreported input switches
     // during transport remain prediction uncertainty, not observed history.
+    bool executionStateAt(
+        const TrajectoryExecutionSample & sample, std::uint64_t timestamp_us,
+        PredictState & state, PredictStateCovariance & covariance) const;
     bool executionStateAt(
         const ReceivedTrajectoryIntent & intent,
         std::uint64_t timestamp_us,

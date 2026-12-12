@@ -496,7 +496,7 @@ REGISTERED=0
 for attempt in $(seq 1 25); do
     registered_count=0
     for vehicle in 0 1 2 3 4; do
-        if grep -q "doRegister() 성공" \
+        if grep -Fq -e 'doRegister() succeeded' -e 'doRegister() 성공' \
                 "${LOG_DIR}/guidance_${vehicle}.log" 2>/dev/null; then
             registered_count=$((registered_count + 1))
         fi
@@ -556,7 +556,7 @@ fi
 
 formation_ready_count=0
 for vehicle in 0 1 2 3 4; do
-    if grep -q "\[Formation\] 활성화" \
+    if grep -Fq -e '[Formation] activated' -e '[Formation] 활성화' \
             "${LOG_DIR}/guidance_${vehicle}.log" 2>/dev/null; then
         formation_ready_count=$((formation_ready_count + 1))
     fi

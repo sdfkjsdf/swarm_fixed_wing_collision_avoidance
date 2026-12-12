@@ -91,7 +91,19 @@ inline bool validParams(const ManeuverSelectionWorkerParams & params) noexcept
         || params.trajectory_refresh_period_us == 0
         || params.candidate_refresh_period_us == 0
         || params.coordination_delay_us == 0
-        || (params.dcpa_use_execution_trajectory && !params.dcpa_use_odometry)
+        || (params.rejoin_monitor_guard_enabled && (v4_execution_policy || params.joint_return_enabled
+            || params.dependency_return_enabled || params.cpa_guard_return_enabled))
+        || (params.slew_limited_return_enabled && params.recovery_mode != RecoveryMode::ReachableBankFive)
+        || (params.paired_recovery_enabled && (params.return_permission_enabled || params.joint_return_enabled
+            || params.dependency_return_enabled || params.cpa_guard_return_enabled
+            || params.execution_policy != ManeuverExecutionPolicy::AmacAdThreshold
+            || !params.evaluation_clock || params.recovery_mode != RecoveryMode::ReachableBankFive || !params.release_dwell_us
+            || !params.evaluator_params.full_horizon_ad_enabled || params.trajectory_refresh_period_us != control_period_us))
+        || (params.return_permission_enabled && (params.joint_return_enabled || params.dependency_return_enabled
+            || params.cpa_guard_return_enabled || !params.release_dwell_us
+            || params.execution_policy != ManeuverExecutionPolicy::AmacAdThreshold))
+        || ((params.dcpa_use_execution_trajectory || params.active_switch_roll_check)
+            && !params.dcpa_use_odometry)
         || (params.dcpa_use_odometry
             && (params.dcpa_use_compensated_belief || params.joint_return_enabled
                 || params.dependency_return_enabled || params.cpa_guard_return_enabled

@@ -7,6 +7,14 @@
 #include <collision_avoidance/selection/DcpaTermination.hpp>
 namespace collision_avoidance::selection {
 using CPA=CpaGuardReturn;
+TEST(ExecutionSeparation, QualifiesUnsafeReversalAgainstClosestPublishedPath) {
+    EXPECT_FALSE(preservesSeparationFloor(11.95, 2.80, 10.0));
+    EXPECT_FALSE(preservesSeparationFloor(11.0, 10.0, 10.0));
+    EXPECT_TRUE(preservesSeparationFloor(2.92, 4.86, 10.0));
+    EXPECT_TRUE(preservesSeparationFloor(20.0, 15.0, 10.0));
+    EXPECT_TRUE(preservesSeparationFloor(9.0, 9.0, 10.0));
+    EXPECT_FALSE(preservesSeparationFloor(NAN, 15.0, 10.0));
+}
 TEST(CpaGuard, FutureHalfLine) {
     EXPECT_DOUBLE_EQ(CPA::closest({100,3,4},{-1,0,0}),5.);
     EXPECT_DOUBLE_EQ(CPA::closest({-12,0,5},{-1,0,0}),13.);
@@ -175,6 +183,31 @@ TEST(RecoveryGuidance, NominalStepMovesTowardGuidanceAndObeysBankAndSlewLimits)
     control.input.a_lat_cmd = 4.4F;
     ASSERT_TRUE(control.stepTowardNominal(latch, 9.F, 150'000, 50'000, limits, g, accept, out));
     EXPECT_NEAR(deg(out.a_lat_cmd), 25., 1.e-5);
+}
+
+TEST(RecoveryGuidance, TransitionUsesPublishedBankAndCanReachNominalBeyondRecoveryBankCap)
+{
+    constexpr double gravity = 9.81;
+    constexpr std::uint64_t period = 50'000;
+    estimation::PredictParams limits{};
+    const estimation::PredictInput latch{20.F, 100.F, 0.F, -10.F};
+    auto published = latch;
+    published.a_lat_cmd = 5.F;
+    const float target = 8.5F;
+    RecoveryGuidance recovery{};
+    estimation::PredictInput next{};
+    const auto accept = [](const auto &) { return true; };
+    EXPECT_FALSE(RecoveryGuidance::canReachNominal(published.a_lat_cmd, target, period, limits, gravity));
+    for (unsigned frame = 1; frame < 8; ++frame) {
+        ASSERT_TRUE(recovery.stepTowardNominal(latch, target, frame * period, period, limits, gravity,
+            accept, next, RecoveryMode::ReachableBankFive, &published));
+        EXPECT_TRUE(RecoveryGuidance::canReachNominal(published.a_lat_cmd, next.a_lat_cmd, period, limits, gravity));
+        EXPECT_GE(next.a_lat_cmd, published.a_lat_cmd);
+        published = next;
+        recovery = {frame * period, 0.F, next};
+    }
+    EXPECT_FLOAT_EQ(published.a_lat_cmd, target);
+    EXPECT_FALSE(RecoveryGuidance::canReachNominal(target, std::numeric_limits<float>::quiet_NaN(), period, limits, gravity));
 }
 
 TEST(RecoveryGuidance, FiveCandidatesTryNearestToNominalFirstInTheirOwnUnits)

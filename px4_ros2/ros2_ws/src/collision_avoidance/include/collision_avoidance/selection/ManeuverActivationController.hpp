@@ -41,6 +41,8 @@ struct ManeuverActivationSample
     bool cpa_guard{false};
     bool ownship_return{false};
     bool allow_deactivation{false};
+    // Accumulate the normal safety dwell while the commanded bank approaches nominal.
+    bool handoff_input_reachable{true};
 };
 
 struct ManeuverActivationStatus

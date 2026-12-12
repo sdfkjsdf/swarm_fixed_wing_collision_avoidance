@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <vector>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -27,6 +28,8 @@
 #include <collision_avoidance/selection/ManeuverActivationController.hpp>
 #include <collision_avoidance/selection/ReturnBarrier.hpp>
 #include <collision_avoidance/selection/DependencyReturn.hpp>
+#include <collision_avoidance/selection/ReturnPermission.hpp>
+#include <collision_avoidance/selection/PairedRecovery.hpp>
 #include <collision_avoidance/selection/CpaGuardReturn.hpp>
 #include <collision_avoidance/selection/DcpaTermination.hpp>
 #include <collision_avoidance/selection/DcpaOdometry.hpp>
@@ -89,6 +92,7 @@ enum class V4ControlArchitecture : std::uint8_t
 
 struct ManeuverSelectionWorkerParams
 {
+    bool plan_ahead_enabled{false};
     bool masd_diagnostics_enabled{false};
     bool stopped_stage_timing_enabled{false};
     int vehicle_id{0};
@@ -105,6 +109,7 @@ struct ManeuverSelectionWorkerParams
     // Project-defined active-best hysteresis. Public AMAC sources do not
     // disclose these numerical margins, so runtime switching is opt-in.
     bool active_switching_enabled{false};
+    bool active_switch_roll_check{false};
     double active_switch_cost_margin{0.0};
     double active_switch_minimum_ad_margin_m{0.0};
     double release_margin_m{0.0};
@@ -121,6 +126,10 @@ struct ManeuverSelectionWorkerParams
     // The production guidance and safety loops share this DDS-domain reference.
     std::function<EvaluationTime()> evaluation_clock{};
     bool joint_return_enabled{false};
+    bool return_permission_enabled{false};
+    bool paired_recovery_enabled{false};
+    bool slew_limited_return_enabled{false};
+    bool rejoin_monitor_guard_enabled{false};
     bool dependency_return_enabled{false};
     bool cpa_guard_return_enabled{false};
     ManeuverExecutionPolicy execution_policy{
@@ -569,10 +578,15 @@ struct ManeuverSelectionWorkerOutput
     // The local library stays complete. Transport sends this compact update
     // between library publications, after the current activation decision.
     std::optional<estimation::TrajectoryIntentPacket> selected_refresh{};
+    estimation::SelectedManeuverState selected_refresh_state{estimation::SelectedManeuverState::Unconfirmed};
     ManeuverSelectionDecision decision{};
     bool has_decision{false};
     ReturnReport return_report{};
     DependencyReport dependency_report{};
+    ReturnPermissionReport permission_report{};
+    paired_recovery::Report paired_report{};
+    const char *paired_result{};
+    bool paired_applied{};
     RecoveryTrace recovery_trace{};
 };
 
@@ -586,7 +600,7 @@ public:
     ManeuverSelectionWorker(const ManeuverSelectionWorker &) = delete;
     ManeuverSelectionWorker & operator=(const ManeuverSelectionWorker &) = delete;
 
-    bool start();
+    bool start(std::function<void()> on_coordination_ready = {});
     void stop();
     // Lifecycle-owner only: stops/joins before reading. Never call from a callback
     // during flight or concurrently with start()/processPendingForTest().
@@ -618,6 +632,8 @@ public:
     bool pushRemoteIntent(
         int remote_vehicle_id,
         const estimation::TrajectoryIntentPacket & packet) noexcept;
+    bool pushPairedRecovery(int id, const paired_recovery::Report &report) noexcept;
+    bool pushReturnPermission(int id, const ReturnPermissionReport & report) noexcept;
     bool pushDependencyReport(int id, const DependencyReport & report) noexcept;
     bool pushReturnReport(int id, const ReturnReport & report) noexcept;
     bool pushRemoteDecision(
@@ -656,6 +672,8 @@ private:
         RemoteDecision,
         ReturnVote,
         DependencyVote,
+        ReturnPermission,
+        PairedRecovery,
     };
 
     struct WorkerInput
@@ -671,6 +689,8 @@ private:
         ManeuverSelectionPeerDecision decision{};
         ReturnReport vote{};
         DependencyReport dependency{};
+        ReturnPermissionReport permission{};
+        paired_recovery::Report paired{};
     };
 
     bool enqueueInput(const WorkerInput & input) noexcept;
@@ -809,6 +829,29 @@ private:
         ManeuverSelectionWorkerOutput & output);
 
     // Interaction-graph component search and diagnostics.
+    struct CommonCandidateFrame {
+        std::uint64_t stamp{0}, epoch{0};
+        std::uint32_t ready_mask{0};
+        MultiAircraftExhaustiveCandidateIntentSets candidates{};
+        std::array<estimation::TrajectoryExecutionSample, kMaximumSelectionAircraft> execution{};
+    };
+    std::vector<CommonCandidateFrame> m_common_candidate_frames;
+    // Only the owner changes these observations. The scoring worker receives an immutable copy.
+    struct UpcomingPlan {
+        std::array<std::uint64_t, kMaximumSelectionAircraft> submitted{};
+        std::uint64_t submitted_target{}, snapshot_cutoff{};
+        bool ready_before_boundary{};
+    };
+    std::unique_ptr<UpcomingPlan> m_upcoming_plan;
+    using PlanSources = std::array<std::uint64_t, kMaximumSelectionAircraft>;
+    bool collectPlanInputs(std::uint64_t target, std::uint64_t cutoff, PlanSources & sources,
+        ManeuverEvaluationRequest * request = nullptr) const;
+    void prepareUpcomingPlan(std::uint64_t frame, bool inline_evaluation);
+    bool liveCandidate(const estimation::ReceivedTrajectoryIntent & anchor,
+        const estimation::ReceivedTrajectoryIntent & candidate, estimation::ReceivedTrajectoryIntent & live);
+    CommonCandidateFrame * candidateFrameFor(std::uint64_t stamp, std::uint64_t epoch);
+    void rememberCommonCandidates(std::size_t aircraft, std::uint64_t stamp, std::uint64_t epoch,
+        const ExhaustiveCandidateIntentSet & candidates);
     void prepareInteractionGraph(ManeuverEvaluationRequest & request);
     void publishPendingInteractionGraphDiagnostics() noexcept;
 
@@ -864,6 +907,8 @@ private:
     {
         MultiAircraftCandidateIntentSets candidates{};
         std::array<std::size_t, kMaximumSelectionAircraft> counts{};
+        // Materialized at the live observation when a just-committed ID has not yet been advertised.
+        std::array<estimation::ReceivedTrajectoryIntent, kMaximumSelectionAircraft> materialized{};
         // Non-owning views into owner-thread caches, valid only in this update.
         // A valid activation sample supplies every currently active peer here.
         std::array<const estimation::ReceivedTrajectoryIntent *,
@@ -874,6 +919,12 @@ private:
         std::array<std::uint64_t, kMaximumSelectionAircraft> state_stamps{};
         const char * peer_error{};
         int failed_peer{-1};
+        int paired_peer{-1};
+        const estimation::ReceivedTrajectoryIntent *paired_motion{};
+        const estimation::ReceivedTrajectoryIntent *paired_fallback{};
+        const estimation::ReceivedTrajectoryIntent &returnIntent(int j) const {
+            return paired_peer == j && paired_motion ? *paired_motion : candidates[j][0];
+        }
         bool peers_valid{false};
         bool reverse_safe{false};
         bool attempted{false};
@@ -893,11 +944,15 @@ private:
     bool peerStateAt(std::size_t id, const estimation::ReceivedTrajectoryIntent & source,
         std::uint64_t now, estimation::PredictState & state,
         estimation::PredictStateCovariance & covariance) const;
+    bool reversalPreservesSeparation(std::uint64_t now_us,
+        const estimation::PredictInput & proposed) const;
     bool executionDcpaClear(std::uint64_t now_us, std::uint64_t max_age_us) const;
     bool dcpaClear(std::uint64_t now_us) const;
     bool recoveryCommand(std::uint64_t now_us, const NominalIntentSet & nominal,
                          const estimation::PredictInput & latch, estimation::PredictInput & out,
-                         bool hold_only, RecoveryTrace & trace);
+                         bool hold_only, RecoveryTrace & trace,
+                         const estimation::PredictInput * published_transition_input,
+                         const estimation::PredictInput *paired_input = nullptr, bool check_unilateral_nominal = false);
     bool peerRecoveryIntent(std::size_t id, std::uint64_t now_us);
     bool buildNominalIntentSet(
         std::uint64_t now_us,
@@ -916,11 +971,21 @@ private:
         std::uint64_t now_us,
         bool check_ownship_transition,
         NominalIntentSet & nominal);
+    struct PairedSlot {
+        int peer{-1};
+        bool responder{}, usable{};
+        estimation::PredictInput own{};
+        paired_recovery::Intent motion{}, fallback{};
+    };
+    void updatePairedRecovery(std::uint64_t now, std::uint32_t needed,
+        const NominalIntentSet &nominal, bool eligible, bool ordinary_return, PairedSlot &slot,
+        ManeuverSelectionWorkerOutput &output);
     bool checkOwnshipReturn(
         std::uint64_t now_us, NominalIntentSet & nominal,
-        ManeuverSelectionDecision & decision);
-    bool evaluateNextActivation(
-        std::uint64_t now_us, const NominalIntentSet & nominal, double & minimum_ad_m);
+        ManeuverSelectionDecision & decision, std::uint32_t &wanted);
+    bool evaluateProjectedActivation(
+        std::uint64_t now_us, std::uint64_t offset_us, const NominalIntentSet & nominal,
+        ReturnMargins &margins, bool can_request, double margin_m);
     void applyFormationActivationGate(
         std::uint64_t now_us,
         bool nominal_safe,
@@ -954,6 +1019,9 @@ private:
     ManeuverActivationController m_activation_controller;
     ReturnBarrier m_return_barrier;
     DependencyReturn m_dependency_return;
+    ReturnPermission m_return_permission;
+    paired_recovery::Report m_pair_offer{}, m_pair_grant{};
+    std::array<paired_recovery::Report, kMaximumSelectionAircraft> m_pair_received{};
     CpaGuardReturn m_cpa_return;
     DcpaTermination m_dcpa;
     RecoveryGuidance m_recovery{};
@@ -993,6 +1061,7 @@ private:
     std::optional<InteractionGraphDiagnostics>
         m_pending_interaction_graph_diagnostics{};
     std::thread m_thread;
+    std::function<void()> m_on_coordination_ready;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_activation_enabled{true};
     std::atomic<std::uint64_t> m_dropped_inputs{0};

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <memory>
 #include <ostream>
+#include <optional>
 #include <thread>
 
 #include <collision_avoidance/common/OrderedSpscInbox.hpp>
@@ -22,6 +23,7 @@ struct RemoteTrajectoryCandidateSet
     std::uint64_t selection_epoch{0}, source_timestamp_us{0};
     estimation::CandidateSetKind candidate_set_kind{estimation::CandidateSetKind::LegacyRoll};
     std::size_t expected_count{0}, count{0};
+    std::optional<std::uint8_t> selected_candidate_id{};
     ExhaustiveCandidateIntentSet candidates{};
 };
 

@@ -11,7 +11,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from compare_leader_follower import ALONG, PAIRS, SIDES, load
+from compare_leader_follower import ALONG, FORMATION_ACTIVATED, PAIRS, SIDES, load
 
 COLORS = ("#202020", "#0072B2", "#D55E00", "#009E73", "#9C4B82")
 NAMES = ("Leader", "R50", "R100", "L50", "L100")
@@ -56,7 +56,7 @@ def analyze(run, mode, seconds, guidance="leader_follower_orbit"):
         return np.interp(w,wall,time)
     joins, join_times = [], []
     for log in logs[1:]:
-        active = wall_stamps(log, "활성화")[0]
+        active = wall_stamps(log, FORMATION_ACTIVATED)[0]
         stamps = [w for w in wall_stamps(log, "cruise complete") if active <= w <= wall[-1]]
         if len(stamps) != 1:
             raise ValueError(f"{run}: expected one cruise-to-join transition, got {len(stamps)}")

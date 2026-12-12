@@ -59,4 +59,13 @@ inline double minimumExecutionSeparation(const estimation::PredictionMeanTraject
     return std::sqrt(minimum_sq);
 }
 
+// Only qualify a reversal of an already executing maneuver when the proposed
+// joint plan itself failed the normal separation test. Equal minima can occur
+// at the shared initial point, even if the two paths subsequently diverge.
+inline bool preservesSeparationFloor(double held, double proposed, double floor_m)
+{
+    return std::isfinite(held) && std::isfinite(proposed)
+        && (proposed > floor_m || proposed >= held);
+}
+
 }  // namespace collision_avoidance::selection

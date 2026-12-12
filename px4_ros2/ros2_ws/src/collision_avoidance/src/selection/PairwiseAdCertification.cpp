@@ -145,7 +145,8 @@ bool PairwiseAdCertificationEvaluator::evaluate(
     std::uint64_t ad_masd_config_version,
     const MultiAircraftExhaustiveCandidateIntentSets & candidate_sets,
     std::size_t aircraft_count,
-    PairwiseAdCertificationSet & result) const
+    PairwiseAdCertificationSet & result, const PairwiseAdCertificationSet * previous,
+    std::uint32_t unchanged_aircraft) const
 {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
@@ -192,6 +193,16 @@ bool PairwiseAdCertificationEvaluator::evaluate(
              second < aircraft_count; ++second) {
             PairwiseAdCertification & certification =
                 candidate.pair_certifications[candidate.pair_count++];
+            const auto pair_mask = (1U << first) | (1U << second);
+            if (previous && previous->valid && previous->evaluation_timestamp_us == evaluation_timestamp_us
+                && previous->selection_epoch == selection_epoch && previous->aircraft_count == aircraft_count
+                && previous->trajectory_library_version == trajectory_library_version
+                && previous->ad_masd_config_version == ad_masd_config_version
+                && (unchanged_aircraft & pair_mask) == pair_mask) {
+                certification = previous->pair_certifications[candidate.pair_count - 1];
+                candidate.evaluated_pair_candidate_count += certification.evaluated_count;
+                continue;
+            }
             certification.first_aircraft = first;
             certification.second_aircraft = second;
             double minimum_ad_m = std::numeric_limits<double>::infinity();

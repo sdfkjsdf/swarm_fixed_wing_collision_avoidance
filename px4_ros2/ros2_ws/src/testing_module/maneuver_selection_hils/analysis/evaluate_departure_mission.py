@@ -49,9 +49,9 @@ def read_events(logs, raw, time):
                 continue
             event = None
             if source == "Preflight":
-                if description.startswith("천이 완료"):
+                if description.startswith(("fixed-wing transition complete", "천이 완료")):
                     event = "fixed_wing"
-                if description.startswith("안정화 완료"):
+                if description.startswith(("stabilization complete", "안정화 완료")):
                     event = "stabilized"
             elif description.startswith("mission "):
                 event = description.split("=", 1)[-1]

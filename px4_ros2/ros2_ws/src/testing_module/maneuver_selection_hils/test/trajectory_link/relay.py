@@ -12,7 +12,8 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from rclpy.signals import SignalHandlerOptions
-from collision_avoidance.msg import TrajectoryIntentBatch
+from collision_avoidance.msg import TrajectoryIntentBatch, TrajectoryIntentRefresh, TrajectoryIntentPlan, TrajectoryIntent
+from rclpy.serialization import deserialize_message
 
 
 def requested_ms(case, relative_s):
@@ -37,16 +38,21 @@ class Relay(Node):
         self.associations = {}
         qos = QoSProfile(depth=6, reliability=ReliabilityPolicy.RELIABLE,
                          durability=DurabilityPolicy.VOLATILE)
+        def callback_for(peer, suffix):
+            def receive(payload):
+                self.take(peer, payload, suffix)
+            return receive
+
+        self.writers = {}
         for peer in range(1, 5):
-            suffix = f"/px4_{peer}/trajectory_intent"
-            self.outputs[peer] = self.create_publisher(TrajectoryIntentBatch,
-                                                       "/test/pc_to_pi_delay" + suffix, qos)
-            def callback_for(i):
-                def receive(payload):
-                    self.take(i, payload)
-                return receive
-            self.create_subscription(TrajectoryIntentBatch, "/common" + suffix,
-                                     callback_for(peer), qos, raw=True)
+            base = f"/px4_{peer}/trajectory_intent"
+            for suffix, message in [("/plan", TrajectoryIntentPlan), ("/refresh", TrajectoryIntentRefresh), ("", TrajectoryIntentBatch),
+                                    ("/selected", TrajectoryIntent)]:
+                topic = base + suffix
+                writer = self.create_publisher(message, "/test/pc_to_pi_delay" + topic, qos)
+                self.writers[peer, suffix] = writer
+                self.create_subscription(message, "/common" + topic, callback_for(peer, suffix), qos, raw=True)
+            self.outputs[peer] = self.writers[peer, "/refresh"]
         self.anchor_timer = self.create_timer(0.2, self.anchor)
         self.route_timer = self.create_timer(2.0, self.routes)
         self.create_timer(0.001, self.drain)
@@ -67,7 +73,7 @@ class Relay(Node):
                 continue
             with path.open("rb") as stream:
                 for line in stream:
-                    if "[Formation] 활성화".encode() in line:
+                    if b"[Formation] activated" in line or "[Formation] 활성화".encode() in line:
                         stamp = re.search(rb"\[(\d+)\.(\d+)\]", line)
                         if stamp:
                             self.members[i] = int(stamp[1])*10**9 + int(stamp[2][:9].ljust(9,b"0"))
@@ -76,7 +82,7 @@ class Relay(Node):
             self.origin = max(self.members.values())
             self.anchor_timer.cancel()
 
-    def take(self, peer, payload):
+    def take(self, peer, payload, suffix):
         arrived, wall = time.monotonic_ns(), time.time_ns()
         relative = None if self.origin is None else (wall-self.origin)/1e9
         delay = requested_ms(self.case, relative)
@@ -85,17 +91,19 @@ class Relay(Node):
         self.serial += 1
         if len(self.queue) >= 2048:
             raise RuntimeError("test relay queue exceeded limit")
-        heapq.heappush(self.queue, (due, self.serial, peer, arrived, wall, delay, payload))
+        heapq.heappush(self.queue, (due, self.serial, peer, arrived, wall, delay, suffix, payload))
         self.peak = max(self.peak, len(self.queue))
         self.drain()
 
     def drain(self):
         while self.queue and self.queue[0][0] <= time.monotonic_ns():
-            _, _, peer, arrived, wall, delay, payload = heapq.heappop(self.queue)
+            _, _, peer, arrived, wall, delay, suffix, payload = heapq.heappop(self.queue)
             before = time.monotonic_ns()
-            self.outputs[peer].publish(payload)
+            self.writers[peer, suffix].publish(payload)
             # CDR encapsulation followed by the first uint64: source_timestamp_us.
             source = int.from_bytes(payload[4:12], "little" if payload[1] & 1 else "big")
+            if suffix == "/plan":
+                source = deserialize_message(payload, TrajectoryIntentPlan).live.source_timestamp_us
             self.rows.append((peer, source, wall, delay, before-arrived, len(payload)))
 
 

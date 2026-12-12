@@ -49,8 +49,8 @@ def formation_failure(root, run, case):
         registered = active = False
         with (root / "log" / run / f"guidance_{v}.log").open("rb") as log:
             for line in log:
-                registered |= "doRegister() 성공".encode() in line
-                active |= "[Formation] 활성화".encode() in line
+                registered |= b"doRegister() succeeded" in line or "doRegister() 성공".encode() in line
+                active |= b"[Formation] activated" in line or "[Formation] 활성화".encode() in line
                 if registered and active:
                     break
         if not registered:

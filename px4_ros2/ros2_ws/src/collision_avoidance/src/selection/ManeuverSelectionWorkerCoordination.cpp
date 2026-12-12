@@ -217,6 +217,8 @@ bool ManeuverSelectionWorker::allRevisionSensitiveParticipantsReady()
             || !peer.decision.proposal_consensus_confirmed
             || peer.decision.proposal_epoch != m_pending_proposal.epoch
             || !proposal_match
+            || (!m_common_candidate_frames.empty()
+                && peer.decision.proposed_candidate_source_timestamps_us != m_pending_proposal.candidate_source_timestamps_us)
             || peer.decision.proposed_v4_cutover
                 != m_pending_proposal.v4_cutover) {
             return false;
@@ -260,7 +262,10 @@ bool ManeuverSelectionWorker::finalizePendingCoordination(
         authoritative_input_revisions[aircraft_index] =
             cache.decision.proposed_candidate_input_revisions[
                 aircraft_index];
-        const bool candidate_tuple_match =
+        const bool common_snapshot_matches = m_common_candidate_frames.empty()
+            || (cache.decision.proposed_candidate_source_timestamps_us == m_pending_proposal.candidate_source_timestamps_us
+                && cache.decision.proposed_candidate_input_revisions == m_pending_proposal.candidate_input_revisions);
+        const bool candidate_tuple_match = common_snapshot_matches &&
             cache.decision.proposed_candidate_ids
                 == m_pending_proposal.candidate_ids
             && cache.decision.proposed_candidate_valid_mask

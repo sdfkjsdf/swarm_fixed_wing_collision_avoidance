@@ -19,7 +19,7 @@ from rosidl_runtime_py.utilities import get_message
 from analyze_stopped_pipeline_timing import parse as parse_pipeline
 from analyze_stopped_stage_timing import analyze as validate_stages, stats
 from read_stopped_observations import parse as parse_observations
-from trajectory_intent_records import iter_candidate_intents
+from trajectory_intent_records import iter_candidate_intents, observation_timestamp
 
 
 def describe(values):
@@ -40,7 +40,7 @@ def read_topics(bag, wanted):
                 cls = get_message(kind)
                 for t, b in conn.execute('SELECT timestamp,data FROM messages WHERE topic_id=? ORDER BY timestamp', (tid,)):
                     message = deserialize_message(b, cls)
-                    items = iter_candidate_intents(message) if name.endswith('/trajectory_intent') else (message,)
+                    items = iter_candidate_intents(message) if name.endswith(('/trajectory_intent', '/trajectory_intent/refresh', '/trajectory_intent/plan')) else (message,)
                     result[name].extend((t, item) for item in items)
     for records in result.values():
         records.sort(key=lambda r: r[0])
@@ -71,7 +71,7 @@ def analyze(run_dir, log):
     prefix = f'/common/px4_{vehicle}/'
     topics = read_topics(Path(summary['bag']), {
         prefix+'maneuver_selection_decision', prefix+'trans_estimator_trajectory_belief',
-        prefix+'trajectory_intent'})
+        prefix+'trajectory_intent', prefix+'trajectory_intent/refresh', prefix+'trajectory_intent/plan'})
     inside = lambda r: start <= r[1]*1000 <= end
     selected = [r for r in stages if inside(r)]
     metrics, series = {}, {}
@@ -174,9 +174,9 @@ def analyze(run_dir, log):
     # Complete seven-candidate arrival at the PC recorder. Receiver observation
     # cadence, NOT the sender's CPU time or delivery to every participant.
     batches = defaultdict(dict)
-    for stamp, m in topics[prefix+'trajectory_intent']:
-        if start <= m.source_timestamp_us*1000 <= end:
-            batches[(int(m.selection_epoch), int(m.source_timestamp_us))].setdefault(int(m.candidate_id), stamp)
+    for stamp, m in topics[prefix+'trajectory_intent'] + topics[prefix+'trajectory_intent/refresh'] + topics[prefix+'trajectory_intent/plan']:
+        if start <= observation_timestamp(m)*1000 <= end:
+            batches[(int(m.selection_epoch), int(observation_timestamp(m)))].setdefault(int(m.candidate_id), stamp)
     complete = sorted(max(d.values()) for d in batches.values() if set(d) == set(range(7)))
     series['pc_full_batch_arrival_gap'] = [[(b-start)/1e9, (b-a)/1e6] for a,b in zip(complete, complete[1:])]
     metrics['pc_full_batch_arrival_gap'] = describe(y for _,y in series['pc_full_batch_arrival_gap'])

@@ -201,7 +201,7 @@ void debugPrintKeySamples(const TrajectorySample & s, std::ostream & os)
            << ", "   << std::setw(10) << v.z << ")\n";
     };
 
-    os << "─── TrajectorySample (NED, 4 시점) ───\n";
+    os << "TrajectorySample (NED, four sample times)\n";
     fmt("t=0.0s  pos", s.pos_t0);
     fmt("t=0.0s  vel", s.vel_t0);
     fmt("t=1.5s  pos", s.pos_t15);

@@ -7,6 +7,8 @@
 #include <memory>
 #include <optional>
 #include <collision_avoidance/msg/trajectory_intent.hpp>
+#include <collision_avoidance/msg/trajectory_intent_refresh.hpp>
+#include <collision_avoidance/msg/trajectory_intent_plan.hpp>
 #include <ostream>
 #include <string>
 
@@ -56,17 +58,18 @@ public:
         bool measure_transport = false);
 
     bool publish(const TrajectoryIntentPackets & packets, std::size_t count);
-    // The first delivered refresh of an epoch always carries the complete library.
+    // One atomic full library and its selected maneuver per control frame.
     bool publishRefresh(const TrajectoryIntentPackets & packets, std::size_t count,
-        const std::optional<estimation::TrajectoryIntentPacket> & selected);
+        const std::optional<estimation::TrajectoryIntentPacket> & selected,
+        estimation::SelectedManeuverState state);
     void writeStoppedTiming(std::ostream & out, int vehicle) const;
 
 private:
     std::unique_ptr<TrajectoryTransportTimingBuffer> m_timing;
     rclcpp::Publisher<collision_avoidance::msg::TrajectoryIntentBatch>::SharedPtr
         m_publisher;
-    rclcpp::Publisher<msg::TrajectoryIntent>::SharedPtr m_selected_publisher;
-    std::optional<std::uint64_t> m_published_epoch;
+    rclcpp::Publisher<msg::TrajectoryIntentRefresh>::SharedPtr m_refresh_publisher;
+    rclcpp::Publisher<msg::TrajectoryIntentPlan>::SharedPtr m_plan_publisher;
 };
 
 class TrajectoryIntentSubscription
@@ -87,6 +90,8 @@ private:
     std::unique_ptr<TrajectoryTransportTimingBuffer> m_timing;
     rclcpp::Subscription<collision_avoidance::msg::TrajectoryIntentBatch>::SharedPtr
         m_subscription;
+    rclcpp::Subscription<msg::TrajectoryIntentRefresh>::SharedPtr m_refresh_subscription;
+    rclcpp::Subscription<msg::TrajectoryIntentPlan>::SharedPtr m_plan_subscription;
     rclcpp::Subscription<msg::TrajectoryIntent>::SharedPtr m_selected_subscription;
 };
 

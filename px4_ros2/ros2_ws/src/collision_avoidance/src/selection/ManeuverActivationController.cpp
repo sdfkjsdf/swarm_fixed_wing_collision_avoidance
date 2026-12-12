@@ -31,7 +31,7 @@ ManeuverActivationStatus ManeuverActivationController::update(
             m_safe_since_us = sample.timestamp_us;
             m_tracking_safe = true;
         }
-        if (sample.timestamp_us - m_safe_since_us >= m_dwell_us) {
+        if (sample.handoff_input_reachable && sample.timestamp_us - m_safe_since_us >= m_dwell_us) {
             m_tracking_safe = false;
             m_status.active = false;
             m_status.just_deactivated = true;

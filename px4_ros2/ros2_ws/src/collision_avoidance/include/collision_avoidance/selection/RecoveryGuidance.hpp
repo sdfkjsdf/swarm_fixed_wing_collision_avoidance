@@ -76,6 +76,23 @@ struct RecoveryGuidance
     static constexpr double max_bank = 0.4363323129985824; // 25 deg
     static constexpr double max_slew = 1.0471975512; // 60 deg/s
 
+    static double bankTravel(std::uint64_t elapsed_us, const estimation::PredictParams &limits)
+    {
+        return elapsed_us * 1.e-6 * std::min(double(limits.phi_setpoint_rate_max), max_slew);
+    }
+
+    static bool canReachNominal(float published, float nominal, std::uint64_t period,
+                                const estimation::PredictParams &limits, double gravity)
+    {
+        if (!std::isfinite(published) || !std::isfinite(nominal) || !period
+            || !std::isfinite(gravity) || gravity <= 0.
+            || !std::isfinite(limits.phi_setpoint_rate_max) || limits.phi_setpoint_rate_max <= 0.F
+            || !std::isfinite(limits.a_lat_max) || limits.a_lat_max <= 0.F) return false;
+        const double delta = std::atan2(double(nominal), gravity) - std::atan2(double(published), gravity);
+        return std::abs(nominal) <= std::nextafter(limits.a_lat_max, std::numeric_limits<float>::infinity())
+            && std::abs(delta) <= bankTravel(period, limits) + std::numeric_limits<float>::epsilon();
+    }
+
     // Move the commanded bank toward the current nominal lateral command.
     // Only a continuing Recovery may hold its previous command, and only
     // after a new forecast with the very same inputs used for the step.
@@ -83,7 +100,8 @@ struct RecoveryGuidance
     bool stepTowardNominal(const Input & latch, float nominal_acceleration,
                            std::uint64_t now, std::uint64_t period,
                            const estimation::PredictParams & limits, double gravity,
-                           Certify && certify, Input & out, RecoveryMode mode = RecoveryMode::NominalStep) const
+                           Certify && certify, Input & out, RecoveryMode mode = RecoveryMode::NominalStep,
+                           const Input * published_transition_input = nullptr) const
     {
         if (!usesNominalTarget(mode) || !now || !period || now < stamp_us || !std::isfinite(nominal_acceleration)
             || !std::isfinite(latch.a_lat_cmd) || !std::isfinite(gravity) || gravity <= 0.
@@ -92,14 +110,17 @@ struct RecoveryGuidance
         if (stamp_us && now - stamp_us > 2 * period) return false;
         // The discrete turn table and predictor can round the same maximum
         // bank to adjacent floats. Start from the actuator-limited command.
-        const double prior = stamp_us ? input.a_lat_cmd
-            : std::clamp(latch.a_lat_cmd, -limits.a_lat_max, limits.a_lat_max);
+        const double prior = published_transition_input
+            ? std::clamp(published_transition_input->a_lat_cmd, -limits.a_lat_max, limits.a_lat_max)
+            : (stamp_us ? input.a_lat_cmd : std::clamp(latch.a_lat_cmd, -limits.a_lat_max, limits.a_lat_max));
         if (!std::isfinite(prior) || std::abs(prior) > limits.a_lat_max) return false;
         const auto elapsed = stamp_us ? std::min(now - stamp_us, period) : period;
-        const double slew = elapsed * 1.e-6 * std::min(double(limits.phi_setpoint_rate_max), max_slew);
+        const double slew = bankTravel(elapsed, limits);
         const double bank = std::atan2(prior, gravity);
-        const double target = std::clamp(std::atan2(double(nominal_acceleration), gravity),
-                                         -max_bank, max_bank);
+        // Once the full nominal command passes the return checks, approach its
+        // aircraft-limited bank with the same slew. Ordinary recovery retains its 25 degree cap.
+        const double bank_limit = published_transition_input ? std::atan2(double(limits.a_lat_max), gravity) : max_bank;
+        const double target = std::clamp(std::atan2(double(nominal_acceleration), gravity), -bank_limit, bank_limit);
         const double reachable_bank = std::clamp(target, bank - slew, bank + slew);
         const double limit = limits.a_lat_max;
         const double target_input = std::clamp(double(nominal_acceleration), -limit, limit);
@@ -122,6 +143,7 @@ struct RecoveryGuidance
             }
         }
         // Never bring back a command from a different longitudinal setpoint.
+        if (published_transition_input && input.a_lat_cmd != published_transition_input->a_lat_cmd) return false;
         if (!stamp_us || last_checked == input.a_lat_cmd || !sameLongitudinal(latch)
             || !certify(input)) return false;
         out = input;

@@ -280,7 +280,7 @@ TEST(TrajectoryIntentTransport, SevenCandidatesShareSourceSnapshotAndPreserveEve
     }
 }
 
-TEST(TrajectoryIntentTransport, FullThenFourCompactUpdatesAndNextFull)
+TEST(TrajectoryIntentTransport, FullLibraryAndSelectedStateEveryFrame)
 {
     if (!rclcpp::ok()) { int argc = 0; rclcpp::init(argc, nullptr); }
     auto node = std::make_shared<rclcpp::Node>("trajectory_refresh_test");
@@ -288,18 +288,30 @@ TEST(TrajectoryIntentTransport, FullThenFourCompactUpdatesAndNextFull)
     executor.add_node(node);
     const std::string topic = "/test/refresh";
     std::array<int, 6> received{};
+    std::array<unsigned, 6> masks{};
+    using State = ce::SelectedManeuverState;
+    const std::array<State, 6> states{State::Unconfirmed, State::Standby, State::Avoiding,
+        State::Recovering, State::Avoiding, State::Standby};
     cc::TrajectoryIntentSubscription receiver(*node, topic,
         [&](const ce::TrajectoryIntentPacket & p) {
             const auto i = (p.source_timestamp_us - 1'000'000) / 50'000;
             ASSERT_LT(i, received.size());
             ++received[i];
             EXPECT_EQ(p.selection_epoch, 4 + i / 5);
-            EXPECT_EQ(p.candidate_set_size, i % 5 ? 1 : 7);
+            if (p.candidate_set_size == 7) {
+                EXPECT_FALSE(masks[i] & (1U << p.candidate_id));
+                masks[i] |= 1U << p.candidate_id;
+                EXPECT_EQ(p.selected_state, (p.candidate_id == i && states[i] != State::Recovering)
+                    ? states[i] : State::Unconfirmed);
+            } else {
+                EXPECT_EQ(i, 3); EXPECT_EQ(p.candidate_set_size, 1);
+                EXPECT_EQ(p.selected_state, State::Recovering);
+            }
             EXPECT_EQ(p.initial_state[0], float(i));
             EXPECT_EQ(p.initial_covariance[0], .125F);
             EXPECT_EQ(p.source_execution_input[3], -2.F);
             EXPECT_TRUE(p.source_execution_input_available);
-            if (i % 5) {
+            if (p.candidate_set_size == 1) {
                 EXPECT_EQ(p.candidate_id, i);
                 EXPECT_EQ(p.candidate_input[3], float(i) + .25F);
                 EXPECT_EQ(p.candidate_input_revision, 100 + i);
@@ -323,18 +335,21 @@ TEST(TrajectoryIntentTransport, FullThenFourCompactUpdatesAndNextFull)
         }
         auto single = packets[i];
         single.candidate_set_size = 1;
-        single.candidate_input[3] = float(i) + .25F;
-        single.candidate_input_revision = 100 + i;
-        single.compressed_mean.pos_t45.x = 50.F + i;
-        ASSERT_TRUE(sender.publishRefresh(packets, 7, single));
+        if (states[i] == State::Recovering) {
+            single.candidate_input[3] = float(i) + .25F;
+            single.candidate_input_revision = 100 + i;
+            single.compressed_mean.pos_t45.x = 50.F + i;
+        }
+        ASSERT_TRUE(sender.publishRefresh(packets, 7, single, states[i]));
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    const std::array<int, 6> expected{7,1,1,1,1,7};
+    const std::array<int, 6> expected{7,7,7,8,7,7};
     while (received != expected && std::chrono::steady_clock::now() < deadline) {
         executor.spin_some();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_EQ(received, expected);
+    for (auto mask : masks) EXPECT_EQ(mask, 127U);
     rclcpp::SerializedMessage batch, single;
     rclcpp::Serialization<collision_avoidance::msg::TrajectoryIntentBatch> batches;
     rclcpp::Serialization<collision_avoidance::msg::TrajectoryIntent> singles;
@@ -343,4 +358,56 @@ TEST(TrajectoryIntentTransport, FullThenFourCompactUpdatesAndNextFull)
     batches.serialize_message(&b, &batch);
     singles.serialize_message(&s, &single);
     EXPECT_LT(single.size(), batch.size());
+}
+
+TEST(TrajectoryIntentTransport, PlanKeepsObservedExecutionSeparateFromSevenFutureCurves)
+{
+    if (!rclcpp::ok()) { int argc = 0; rclcpp::init(argc, nullptr); }
+    auto node = std::make_shared<rclcpp::Node>("trajectory_plan_test");
+    using State = ce::SelectedManeuverState;
+    unsigned mask = 0;
+    int live_count = 0;
+    cc::TrajectoryIntentSubscription receiver(*node, "/test/plan_ahead",
+        [&](const ce::TrajectoryIntentPacket & p) {
+            if (p.candidate_set_size == 1) {
+                ++live_count;
+                EXPECT_EQ(p.source_timestamp_us, 1'200'000U);
+                EXPECT_EQ(p.planning_observation_us, 0U);
+                EXPECT_EQ(p.selected_state, State::Recovering);
+                EXPECT_EQ(p.initial_state[0], 100.F);
+            } else {
+                ASSERT_EQ(p.candidate_set_size, 7);
+                EXPECT_EQ(p.source_timestamp_us, 1'250'000U);
+                EXPECT_EQ(p.planning_observation_us, 1'200'000U);
+                EXPECT_EQ(p.initial_state[0], 101.F);
+                EXPECT_FALSE(mask & (1U << p.candidate_id));
+                mask |= 1U << p.candidate_id;
+            }
+        }, 6);
+    cc::TrajectoryIntentPublisher publisher(*node, "/test/plan_ahead", 6);
+    cc::TrajectoryIntentPackets packets{};
+    for (std::size_t i = 0; i < packets.size(); ++i) {
+        auto & p = packets[i];
+        p.candidate_id = i;
+        p.selection_epoch = 4;
+        p.source_timestamp_us = 1'250'000;
+        p.planning_observation_us = 1'200'000;
+        p.candidate_set_size = 7;
+        p.initial_state[0] = 101.F;
+    }
+    auto live = packets[2];
+    live.planning_observation_us = 0;
+    live.candidate_set_size = 1;
+    EXPECT_FALSE(publisher.publishRefresh(packets, 7, live, State::Recovering));
+    live.source_timestamp_us = 1'200'000;
+    live.initial_state[0] = 100.F;
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    ASSERT_TRUE(publisher.publishRefresh(packets, 7, live, State::Recovering));
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < end && (!live_count || mask != 127)) {
+        rclcpp::spin_some(node);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_EQ(live_count, 1);
+    EXPECT_EQ(mask, 127U);
 }

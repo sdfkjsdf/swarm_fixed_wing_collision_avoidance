@@ -27,9 +27,13 @@ rosidl_generate_interfaces(${PROJECT_NAME}
     "msg/TrajectoryIntent.msg"
     "msg/TrajectoryCandidate.msg"
     "msg/TrajectoryIntentBatch.msg"
+    "msg/TrajectoryIntentRefresh.msg"
+    "msg/TrajectoryIntentPlan.msg"
     "msg/ManeuverSelectionDecision.msg"
     "msg/ManeuverCoordination.msg"
     "msg/ReturnCoordination.msg"
+    "msg/ReturnPermission.msg"
+    "msg/PairedRecovery.msg"
     "msg/ReturnDependency.msg"
     "msg/InteractionGraphDiagnostics.msg"
     "msg/ManeuverBudgetTrace.msg"
@@ -270,6 +274,7 @@ add_library(maneuver_selection_worker STATIC
     src/selection/ManeuverEvaluationWorker.cpp
     src/selection/RemoteTrajectoryWorker.cpp
     src/selection/ManeuverSelectionWorkerActivation.cpp
+    src/selection/ManeuverSelectionWorkerPairedRecovery.cpp
     src/selection/ManeuverSelectionWorkerCoordination.cpp
     src/selection/ManeuverSelectionWorkerInteractionGraph.cpp
     src/selection/ManeuverSelectionWorkerTrajectory.cpp
@@ -492,6 +497,9 @@ if(BUILD_TESTING)
     ament_add_gtest(test_cpa_guard_return test/test_cpa_guard_return.cpp)
     target_link_libraries(test_cpa_guard_return maneuver_selection_worker)
     target_include_directories(test_cpa_guard_return PRIVATE include)
+
+    ament_add_gtest(test_return_permission test/test_return_permission.cpp)
+    target_include_directories(test_return_permission PRIVATE include)
 
     ament_add_gtest(test_dependency_return test/test_dependency_return.cpp)
     target_include_directories(test_dependency_return PRIVATE include)

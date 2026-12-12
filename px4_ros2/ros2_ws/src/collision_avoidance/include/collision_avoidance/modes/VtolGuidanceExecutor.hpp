@@ -32,6 +32,9 @@ public:
     void runState(State state, px4_ros2::Result previous_result);
 
 private:
+    void waitForArmedAfterTimeout();
+    rclcpp::TimerBase::SharedPtr _arm_status_timer;
+
     /* framework 관리 핸들 — _ prefix
        (px4_ros2 가 lifecycle 관리: rclcpp::Node, doRegister() 된 ModeBase 서브클래스) */
     rclcpp::Node &      _node;

@@ -67,7 +67,7 @@ VtolPreflightMode::VtolPreflightMode(rclcpp::Node & node, int vehicle_id, int to
 
 void VtolPreflightMode::onActivate()
 {
-    RCLCPP_INFO(_node.get_logger(), "[Preflight] 활성화");
+    RCLCPP_INFO(_node.get_logger(), "[Preflight] activated");
 
     /* 활성화 시 현재 VTOL 상태에 따라 시작 단계 결정 */
     const auto vtol_state = _vtol->getCurrentState();
@@ -86,11 +86,19 @@ void VtolPreflightMode::onActivate()
 
 void VtolPreflightMode::onDeactivate()
 {
-    RCLCPP_INFO(_node.get_logger(), "[Preflight] 비활성화");
+    RCLCPP_INFO(_node.get_logger(), "[Preflight] deactivated");
 }
 
 void VtolPreflightMode::updateSetpoint(float /*dt_s*/)
 {
+    // PX4 may activate the executor's owned mode immediately after arming.
+    // Only the completed PX4 takeoff operation authorizes a transition.
+    if (!m_takeoff_complete) {
+        if (_vtol->getCurrentState() == px4_ros2::VTOL::State::Multicopter) {
+            _mc_trajectory->update(Eigen::Vector3f::Zero());
+        }
+        return;
+    }
     switch (m_phase) {
 
         case Phase::TransitionToFw:
@@ -108,7 +116,7 @@ void VtolPreflightMode::updateSetpoint(float /*dt_s*/)
 
                 if (allAgentsInFw() && elapsed > kMinStabilizeSec) {
                     RCLCPP_INFO(_node.get_logger(),
-                        "[Preflight] 안정화 완료 → completed() (cruise alt=%.1f m)",
+                        "[Preflight] stabilization complete (cruise alt=%.1f m)",
                         m_cruise_altitude_amsl);
                     completed(px4_ros2::Result::Success);
                 } else if (static_cast<int>(elapsed) % 5 == 0 && elapsed > 4.5) {
@@ -119,7 +127,7 @@ void VtolPreflightMode::updateSetpoint(float /*dt_s*/)
                     if (waiting > 0) {
                         RCLCPP_INFO_THROTTLE(_node.get_logger(),
                             *_node.get_clock(), 5000,
-                            "[Preflight] FW 진입 대기: %d/%d 미완료",
+                            "[Preflight] Waiting for fixed-wing flight: %d of %d aircraft pending",
                             waiting, m_total_agent_num);
                     }
                 }
@@ -146,11 +154,11 @@ void VtolPreflightMode::runTransitionToFw()
             m_cruise_altitude_amsl =
                 static_cast<float>(_global_position->position().z());
             RCLCPP_INFO(_node.get_logger(),
-                "[Preflight] 천이 완료 → FwCruise (alt=%.1f m AMSL)",
+                "[Preflight] fixed-wing transition complete, entering cruise (alt=%.1f m AMSL)",
                 m_cruise_altitude_amsl);
         } else {
             RCLCPP_WARN(_node.get_logger(),
-                "[Preflight] 천이 완료, 그러나 global position invalid");
+                "[Preflight] fixed-wing transition complete, global position invalid");
         }
         m_phase            = Phase::FwCruise;
         _phase_start_time = _node.get_clock()->now();

@@ -1551,6 +1551,102 @@ TEST(ManeuverSelectionWorker, TimerSelectionKeepsTheCommonEpochAndFrozenLibrary)
     EXPECT_FALSE(output->decision.command_execution_requested);
 }
 
+TEST(ManeuverSelectionWorker, SynchronizedPlanningUsesLatestCompleteFrameAndRejectsDifferentProvenance)
+{
+    constexpr std::uint64_t start = 6'500'000;
+    std::uint64_t now = start;
+    auto p = params();
+    p.exhaustive_test_mode = p.interaction_graph_params.enabled = true;
+    p.evaluation_clock = [&] {
+        return cs::EvaluationTime{static_cast<std::int64_t>(now), now, 0};
+    };
+    auto local = std::make_unique<cs::ManeuverSelectionWorker>(p);
+    p.vehicle_id = 1;
+    auto peer = std::make_unique<cs::ManeuverSelectionWorker>(p);
+    cs::ManeuverSelectionWorkerOutput own, remote;
+    for (unsigned tick = 0; tick <= 5; ++tick) {
+        const auto stamp = start + tick * cs::control_period_us;
+        now = stamp + 30'000;
+        ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(stamp)));
+        ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(stamp)));
+        own = pushGraphBeliefAndProcess(*local, beliefSnapshot(stamp, 0, 0, 20, 0));
+        remote = pushGraphBeliefAndProcess(*peer, beliefSnapshot(stamp, 30, 0, -20, 0));
+        if (tick == 5) break;
+        for (std::size_t k = 0; k < 7; ++k) {
+            ASSERT_TRUE(peer->pushRemoteIntent(0, own.intent_packets[k]));
+            // The latest peer frame is incomplete at the local planning deadline.
+            if (tick != 4 || k != 6) ASSERT_TRUE(local->pushRemoteIntent(1, remote.intent_packets[k]));
+        }
+    }
+    ASSERT_TRUE(own.decision.proposal_valid);
+    ASSERT_TRUE(remote.decision.proposal_valid);
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(own.decision.proposed_candidate_source_timestamps_us[i], start + 150'000);
+        EXPECT_EQ(remote.decision.proposed_candidate_source_timestamps_us[i], start + 200'000);
+    }
+    // Hold IDs and inputs equal so that only a different source frame can veto the commit.
+    auto matching_tuple = peerDecision(remote.decision);
+    matching_tuple.proposed_candidate_ids = own.decision.proposed_candidate_ids;
+    matching_tuple.proposed_candidate_valid_mask = own.decision.proposed_candidate_valid_mask;
+    matching_tuple.proposed_candidate_input_revisions = own.decision.proposed_candidate_input_revisions;
+    ASSERT_TRUE(local->pushRemoteDecision(1, matching_tuple));
+    ASSERT_TRUE(local->processPendingForTest());
+    const auto result = local->tryPopOutput();
+    ASSERT_TRUE(result && result->has_decision);
+    EXPECT_FALSE(result->decision.proposal_consensus_confirmed);
+    EXPECT_FALSE(result->decision.coordination_qualified);
+}
+
+TEST(ManeuverSelectionWorker, ChangedExecutionAfterFrozenLibraryUsesNewStateAndRequiresMatchingSources)
+{
+    constexpr std::uint64_t start = 6'500'000;
+    std::uint64_t now = start;
+    auto config = params();
+    config.exhaustive_test_mode = config.interaction_graph_params.enabled = true;
+    config.evaluation_clock = [&] {
+        return cs::EvaluationTime{static_cast<std::int64_t>(now), now, 0};
+    };
+    auto local = std::make_unique<cs::ManeuverSelectionWorker>(config);
+    config.vehicle_id = 1;
+    auto peer = std::make_unique<cs::ManeuverSelectionWorker>(config);
+    cs::ManeuverSelectionWorkerOutput own, other;
+    for (unsigned tick = 0; tick <= 5; ++tick) {
+        const auto stamp = start + tick * cs::control_period_us;
+        now = stamp + 30'000;
+        ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(stamp)));
+        ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(stamp)));
+        own = pushGraphBeliefAndProcess(*local, beliefSnapshot(stamp, 0, 0, 20, 0));
+        ASSERT_TRUE(peer->pushPublishedSetpoint(publishedInput(stamp, tick == 3 ? 11.69F : -11.69F)));
+        other = pushBeliefAndProcess(*peer, beliefSnapshot(stamp, 30, 0, -20, 0));
+        if (tick == 5) break;
+        for (std::size_t k = 0; k < 7; ++k) {
+            ASSERT_TRUE(peer->pushRemoteIntent(0, own.intent_packets[k]));
+            if (tick <= 2) ASSERT_TRUE(local->pushRemoteIntent(1, other.intent_packets[k]));
+        }
+        if (tick > 2) {
+            // Legacy sender publishes only its selected trajectory between full libraries.
+            auto live = other.intent_packets[2];
+            live.candidate_set_size = 1;
+            ASSERT_TRUE(local->pushRemoteIntent(1, live));
+        }
+    }
+    ASSERT_TRUE(own.decision.proposal_valid);
+    ASSERT_TRUE(other.decision.proposal_valid);
+    EXPECT_EQ(own.decision.proposed_candidate_source_timestamps_us[0], start + 100'000);
+    EXPECT_EQ(own.decision.proposed_candidate_source_timestamps_us[1], start + 200'000);
+    auto matching = peerDecision(other.decision);
+    matching.proposed_candidate_ids = own.decision.proposed_candidate_ids;
+    matching.proposed_candidate_valid_mask = own.decision.proposed_candidate_valid_mask;
+    matching.proposed_candidate_input_revisions = own.decision.proposed_candidate_input_revisions;
+    matching.proposed_candidate_source_timestamps_us = own.decision.proposed_candidate_source_timestamps_us;
+    matching.proposed_candidate_source_timestamps_us[1] = start + 100'000;
+    ASSERT_TRUE(local->pushRemoteDecision(1, matching));
+    ASSERT_TRUE(local->processPendingForTest());
+    const auto result = local->tryPopOutput();
+    ASSERT_TRUE(result && result->has_decision);
+    EXPECT_FALSE(result->decision.proposal_consensus_confirmed);
+}
+
 TEST(ManeuverSelectionWorker, ReusedFrozenStorageDoesNotLeakAcrossIncompleteEpoch)
 {
     auto p = params();
@@ -1828,6 +1924,74 @@ TEST(ManeuverEvaluationWorker, BoundedMailboxHoldsSnapshotUntilReleaseAndRestart
     }
 }
 
+TEST(ManeuverEvaluationWorker, UpdatedExecutionTurnsAPreviouslyFeasiblePairUnsafe)
+{
+    // Rounded states from the flocking encounter, with a shared diagonal covariance
+    // to isolate the starting state and the input used to reach the evaluation time.
+    const std::array<ce::PredictState, 2> frozen{{
+        {-498.38F, 257.97F, 15.69F, 20.49F, 1.945F, -.524F, .374F, .275F},
+        {-536.83F, 342.69F, 16.58F, 23.62F, -1.054F, -.040F, -.436F, -.633F},
+    }};
+    const std::array<ce::PredictState, 2> observed{{
+        {-499.96F, 261.76F, 15.58F, 20.50F, 1.983F, -.466F, .338F, .371F},
+        {-534.98F, 339.27F, 16.59F, 23.53F, -1.092F, .019F, -.523F, -.578F},
+    }};
+    const std::array<float, 7> variance{.17F, .17F, .15F, .02F, .00022F, .013F, .00017F};
+    ce::PredictStateCovariance covariance{};
+    for (std::size_t i = 0; i < variance.size(); ++i) covariance[7 * i + i] = variance[i];
+
+    auto turns = ce::makeLevelTurnCandidateTable(20.F, std::numeric_limits<float>::quiet_NaN());
+    ce::PredictParams dynamics;
+    dynamics.bank_drag_mps2 = .38F;
+    dynamics.a_lat_max = turns.inputs.back().a_lat_cmd;
+    cs::ManeuverCombinationEvaluatorParams evaluation;
+    evaluation.full_horizon_ad_enabled = true;
+    evaluation.desired_separation_distance_m = 10.;
+    evaluation.ownship_half_wingspan_m = evaluation.threat_half_wingspan_m = 1.072;
+    cs::InteractionGraphParams graph;
+    graph.enabled = true;
+    cs::ManeuverEvaluationWorker worker(evaluation, graph, dynamics);
+    ce::TrajectoryPredict predictor(dynamics);
+    ce::TrajectoryIntentSender sender(predictor, turns);
+    ce::TrajectoryIntentReceiver receiver(predictor);
+    for (bool refresh : {false, true}) {
+        auto *request = worker.beginRequest();
+        ASSERT_NE(request, nullptr);
+        request->epoch = 1;
+        request->timestamp_us = 1'250'000;
+        request->aircraft_count = 2;
+        request->complete = request->exhaustive = true;
+        for (std::size_t i = 0; i < frozen.size(); ++i) {
+            request->counts[i] = turns.inputs.size();
+            for (std::size_t id = 0; id < turns.inputs.size(); ++id) {
+                ce::TrajectoryIntentPacket packet;
+                ASSERT_TRUE(sender.buildForSelectedCandidate(1'000'000, id,
+                    frozen[i], covariance, packet, request->epoch));
+                packet.candidate_set_size = turns.inputs.size();
+                packet.source_execution_input_available = true;
+                packet.source_execution_input = {20.F, turns.inputs.front().h_cmd,
+                    0.F, turns.inputs.front().a_lat_cmd};
+                ASSERT_TRUE(receiver.receive(packet, request->candidates[i][id]));
+            }
+            if (refresh) {
+                request->execution_updates[i] = {1'200'000, observed[i], covariance,
+                    turns.inputs.back(), true};
+            }
+        }
+        worker.submit();
+        ASSERT_TRUE(worker.processOneForTest());
+        ASSERT_NE(worker.readyResult(), nullptr);
+        const auto &certs = worker.readyResult()->result.certifications;
+        ASSERT_TRUE(certs.valid);
+        const auto *pair = certs.findPair(0, 1);
+        ASSERT_NE(pair, nullptr);
+        const auto *left_turns = pair->find(0, 0);
+        ASSERT_NE(left_turns, nullptr);
+        EXPECT_EQ(left_turns->feasible, !refresh) << left_turns->ad_m;
+        worker.release();
+    }
+}
+
 TEST(ManeuverEvaluationWorker, FrozenGraphStartsCandidatesAfterHeldExecution)
 {
     cs::InteractionGraphParams graph;
@@ -1863,9 +2027,20 @@ TEST(ManeuverEvaluationWorker, FrozenGraphStartsCandidatesAfterHeldExecution)
         }
         auto x = request->candidates[v][0].cone[0].mean;
         auto p = request->candidates[v][0].cone[0].state_covariance;
-        ASSERT_TRUE(uncertainty.compensateFusionHorizonDelay(predictor,
-            request->candidates[v][0].source_execution_input, .2, x, p));
-        // Independent construction: actual held input first, then each candidate.
+        auto command = request->candidates[v][0].source_execution_input;
+        double remaining = .2;
+        if (v == 1) {
+            // The compact update is an observed state at 150 ms. Give it a
+            // distinct position, bank and uncertainty to catch backdating.
+            x.p_e += 12.F;
+            x.phi = -.45F;
+            p[0] += .3F;
+            command.a_lat_cmd = -command.a_lat_cmd;
+            request->execution_updates[v] = {1'150'000, x, p, command, true};
+            remaining = .05;
+        }
+        ASSERT_TRUE(uncertainty.compensateFusionHorizonDelay(predictor, command, remaining, x, p));
+        // Independently roll all seven candidates from the corrected state.
         for (int id = 0; id < 7; ++id) {
             ASSERT_TRUE(sender.buildForSelectedCandidate(request->timestamp_us,
                 id, x, p, packet, 4));
@@ -1893,6 +2068,7 @@ TEST(ManeuverEvaluationWorker, FrozenGraphStartsCandidatesAfterHeldExecution)
         request->candidates[0][6].candidate_input_revision);
     EXPECT_EQ(result->result.certifications.source_timestamps_us[0], 1'200'000U);
     EXPECT_EQ(result->result.graph.graph.source_timestamps_us[0], 1'000'000U);
+    EXPECT_EQ(result->result.graph.graph.source_timestamps_us[1], 1'150'000U);
     worker.release();
     // No silent use of a hypothetical input if execution metadata is missing.
     request = worker.beginRequest();
@@ -2420,10 +2596,13 @@ TEST(ManeuverSelectionWorker, MonitorsActivationBetweenSelectionEvents)
     EXPECT_EQ(second_output.decision.local_selection_epoch, selected_epoch);
 }
 
-static void verifyOwnshipReturnWithoutFleetVote(int peer_gate, bool formation_profile = false)
+static void verifyOwnshipReturnWithoutFleetVote(
+    int peer_gate, bool formation_profile = false, bool rejoin_monitor_guard = false)
 {
     auto first_params = params();
     auto second_params = params(1);
+    first_params.rejoin_monitor_guard_enabled = rejoin_monitor_guard;
+    second_params.rejoin_monitor_guard_enabled = rejoin_monitor_guard;
     if (formation_profile) {
         for (auto * config : {&first_params, &second_params}) {
             config->evaluator_params.full_horizon_ad_enabled = true;
@@ -2565,6 +2744,11 @@ static void verifyOwnshipReturnWithoutFleetVote(int peer_gate, bool formation_pr
 TEST(ManeuverSelectionWorker, FormationDwellNeedsLocalClearanceWithoutPeerVotes)
 {
     verifyOwnshipReturnWithoutFleetVote(1, true);
+}
+
+TEST(ManeuverSelectionWorker, RejoinMonitorGuardReleasesSeparatingAircraftWithoutFleetVotes)
+{
+    verifyOwnshipReturnWithoutFleetVote(1, true, true);
 }
 
 TEST(ManeuverSelectionWorker, OwnshipReturnIgnoresFleetVoteAndItsTimestamp)
@@ -5156,4 +5340,136 @@ TEST(StoppedObservations, GraphControlAndCommitAreIndependentOfRecording)
         EXPECT_EQ(off[i].decision.activation_requested, on[i].decision.activation_requested);
         EXPECT_DOUBLE_EQ(off[i].decision.ad_m, on[i].decision.ad_m);
     }
+}
+
+TEST(PairedRecovery, GrantIsBoundToBothEpisodesAndTheRequestedFrame)
+{
+    namespace pr = cs::paired_recovery;
+    const ce::PredictInput published{20.F,100.F,0.F,0.F}, target{20.F,100.F,0.F,6.F};
+    const auto options=pr::choices(published,target,50'000,{},9.80665);
+    EXPECT_FLOAT_EQ(options[0].a_lat_cmd,0.F);
+    EXPECT_GT(options[1].a_lat_cmd,0.F);
+    EXPECT_LT(options[1].a_lat_cmd,options[2].a_lat_cmd);
+    EXPECT_LT(options[2].a_lat_cmd,6.F);
+    pr::Report offer{200'000,50'000,100'000,200'000,350'000,1,-1,-1,options,published};
+    pr::Report grant{250'000,100'000,50'000,200'000,350'000,0,2,1,options,published};
+    ASSERT_TRUE(pr::valid(offer,50'000));
+    ASSERT_TRUE(pr::valid(grant,50'000));
+    EXPECT_TRUE(pr::matches(offer,grant));
+    ++grant.peer_episode;
+    EXPECT_FALSE(pr::matches(offer,grant));
+    --grant.peer_episode;
+    grant.stamp=grant.start;
+    EXPECT_FALSE(pr::valid(grant,50'000));
+    grant.stamp=250'000;
+    grant.controls[1].a_lat_cmd=NAN;
+    EXPECT_FALSE(pr::valid(grant,50'000));
+}
+
+TEST(PairedRecovery, NinePairsCanSelectAsymmetricProgressOrRejectEveryPair)
+{
+    namespace pr = cs::paired_recovery;
+    auto safe=pr::select([](int i,int j){ return i==2 && j==0 ? 4.01 : -8.68; },1.);
+    EXPECT_EQ(safe.own,2);
+    EXPECT_EQ(safe.peer,0);
+    auto blocked=pr::select([](int,int){ return 0.99; },1.);
+    EXPECT_EQ(blocked.own,-1);
+    EXPECT_EQ(blocked.peer,-1);
+}
+
+TEST(PairedRecovery, OneFramePromiseEndsInsideTheFirstPredictionInterval)
+{
+    namespace pr = cs::paired_recovery;
+    constexpr std::uint64_t now = 2'000'000;
+    ce::PredictParams limits;
+    limits.a_lat_max = 15.F;
+    ce::TrajectoryPredict predictor(limits);
+    ce::TrajectoryUncertainty uncertainty;
+    ce::TrajectoryIntentSender sender(predictor, {});
+    ce::TrajectoryIntentReceiver receiver(predictor);
+    const ce::PredictInput current{20, 100, 0, 9};
+    const ce::PredictInput nominal{20, 100, 0, -6};
+    auto above_cap = nominal;
+    above_cap.a_lat_cmd = 13;
+    const auto capped = pr::choices(current, above_cap, 50'000, limits, 9.80665);
+    EXPECT_FLOAT_EQ(capped[2].a_lat_cmd, current.a_lat_cmd);
+
+    ce::PredictState state{0, 0, 100, 20, 0, 0, 0};
+    ce::PredictStateCovariance covariance{};
+    for (unsigned i = 0; i < 7; ++i) covariance[i*7+i] = .01F;
+    ce::TrajectoryIntentPacket packet;
+    pr::Intent baseline, mixed;
+    ASSERT_TRUE(sender.buildForCandidateInput(now, 3, nominal, state, covariance, packet));
+    ASSERT_TRUE(receiver.receive(packet, baseline));
+    ASSERT_TRUE(pr::oneStep(now, 50'000, baseline, current, predictor, uncertainty, sender, receiver, mixed));
+    state = baseline.cone.front().mean;
+    covariance = baseline.cone.front().state_covariance;
+    ASSERT_TRUE(uncertainty.compensateFusionHorizonDelay(predictor, current, .05F, state, covariance));
+    ASSERT_TRUE(uncertainty.compensateFusionHorizonDelay(predictor, nominal, .05F, state, covariance));
+    EXPECT_NEAR(mixed.cone[1].mean.phi, state.phi, 1.e-5);
+    EXPECT_NEAR(mixed.cone[1].mean.p_n, state.p_n, 1.e-4);
+    EXPECT_FLOAT_EQ(mixed.cone[1].time_offset_s, .1F);
+    EXPECT_EQ(mixed.cone[1].state_covariance, covariance);
+    EXPECT_EQ(mixed.cone.back().time_offset_s, baseline.cone.back().time_offset_s);
+    EXPECT_FALSE(pr::oneStep(now+50'000, 50'000, baseline, current, predictor, uncertainty, sender, receiver, mixed));
+}
+
+TEST(ManeuverSelectionWorker, ScoresReceivedPlansEarlyButProposesOnlyAtDeadlineAndRequiresPeerAgreement)
+{
+    constexpr std::uint64_t start = 6'500'000;
+    constexpr std::uint64_t period = 250'000;
+    std::uint64_t now = start;
+    auto config = params();
+    config.plan_ahead_enabled = true;
+    config.execution_policy = cs::ManeuverExecutionPolicy::AmacAdThreshold;
+    config.exhaustive_test_mode = config.interaction_graph_params.enabled = true;
+    config.evaluation_clock = [&] {
+        return cs::EvaluationTime{static_cast<std::int64_t>(now), now, 0};
+    };
+    auto local = std::make_unique<cs::ManeuverSelectionWorker>(config);
+    config.vehicle_id = 1;
+    auto peer = std::make_unique<cs::ManeuverSelectionWorker>(config);
+    cs::ManeuverSelectionWorkerOutput own, other;
+    for (unsigned tick = 0; tick <= 10; ++tick) {
+        const auto stamp = start + tick * cs::control_period_us;
+        now = stamp + 12'000;
+        ASSERT_TRUE(local->pushNominalSetpoint(nominalSnapshot(stamp)));
+        ASSERT_TRUE(peer->pushNominalSetpoint(nominalSnapshot(stamp)));
+        own = pushGraphBeliefAndProcess(*local, beliefSnapshot(stamp, 0, 0, 20, 0));
+        other = pushGraphBeliefAndProcess(*peer, beliefSnapshot(stamp, 35, 0, -20, 0));
+        if (tick == 10) break;
+        ASSERT_EQ(own.intent_packet_count, 7U);
+        ASSERT_TRUE(own.selected_refresh);
+        EXPECT_EQ(own.selected_refresh->source_timestamp_us, stamp);
+        EXPECT_EQ(own.selected_refresh->planning_observation_us, 0U);
+        for (const auto & candidate : own.intent_packets) {
+            EXPECT_EQ(candidate.source_timestamp_us, start + (tick / 5 + 1) * period);
+            EXPECT_EQ(candidate.planning_observation_us, stamp);
+        }
+        if (tick < 5) EXPECT_FALSE(own.decision.proposal_valid);
+        if (tick == 5) {
+            ASSERT_TRUE(own.decision.proposal_valid);
+            ASSERT_TRUE(other.decision.proposal_valid);
+            EXPECT_EQ(own.decision.proposal_timestamp_us, stamp);
+            EXPECT_EQ(own.decision.proposed_candidate_source_timestamps_us[0], stamp - cs::control_period_us);
+            EXPECT_EQ(own.decision.proposed_candidate_source_timestamps_us[1], stamp - cs::control_period_us);
+            EXPECT_FALSE(own.decision.coordination_qualified);
+            const auto committed = confirmTwoAircraftProposal(*local, *peer, own, other);
+            EXPECT_TRUE(committed[0].decision.coordination_qualified);
+            EXPECT_TRUE(committed[1].decision.coordination_qualified);
+        }
+        if (tick == 9) {
+            // Deliver the last revision to the local owner only at the decision
+            // boundary. The score from an earlier revision cannot authorize it.
+            for (const auto & packet : other.intent_packets) ASSERT_TRUE(local->pushRemoteIntent(1, packet));
+            for (const auto & packet : own.intent_packets) ASSERT_TRUE(peer->pushRemoteIntent(0, packet));
+            ASSERT_TRUE(peer->processPendingForTest());
+        } else {
+            exchangePackets(*local, *peer, own, other);
+        }
+    }
+    EXPECT_FALSE(own.decision.proposal_valid);
+    EXPECT_TRUE(own.decision.coordination_qualified);
+    ASSERT_TRUE(other.decision.proposal_valid);
+    EXPECT_EQ(other.decision.proposal_timestamp_us, start + 2 * period);
 }

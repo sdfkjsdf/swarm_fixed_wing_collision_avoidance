@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 
 def iter_candidate_intents(message):
+    observation = int(message.live.source_timestamp_us) if hasattr(message, 'live') else 0
+    message = getattr(message, 'library', message)
     if not hasattr(message, 'candidates'):
         yield message
         return
@@ -22,6 +24,7 @@ def iter_candidate_intents(message):
     for candidate in candidates:
         yield SimpleNamespace(
             source_timestamp_us=message.source_timestamp_us,
+            planning_observation_us=observation,
             selection_epoch=message.selection_epoch,
             candidate_set_size=count,
             candidate_set_kind=message.candidate_set_kind,
@@ -31,3 +34,7 @@ def iter_candidate_intents(message):
             source_execution_input=message.source_execution_input,
             source_execution_input_available=message.source_execution_input_available,
             **{field: getattr(candidate, field) for field in fields})
+
+
+def observation_timestamp(intent):
+    return getattr(intent, 'planning_observation_us', 0) or intent.source_timestamp_us

@@ -228,3 +228,29 @@ TEST(PairwiseAdCertification, ComponentSearchHasNoRejoinObjective)
 }
 
 }  // namespace
+
+TEST(PairwiseAdCertification, IncrementalScoresEqualFullScoresWhenOneOfThreeAircraftChanges)
+{
+    constexpr std::uint64_t epoch = 4;
+    auto sets = twoAircraftLibrary(epoch);
+    auto update = [&](double east) {
+        for (std::size_t i = 0; i < sets[2].size(); ++i)
+            sets[2][i] = linearIntent(1'000'000, epoch, static_cast<std::uint8_t>(i), east + i * 10.0);
+    };
+    cs::PairwiseAdCertificationEvaluator evaluator;
+    cs::PairwiseAdCertificationSet prior, incremental, full;
+    update(90.0);
+    ASSERT_TRUE(evaluator.evaluate(1'000'000, epoch, 1, 1, sets, 3, prior));
+    update(25.0);
+    ASSERT_TRUE(evaluator.evaluate(1'000'000, epoch, 1, 1, sets, 3, incremental, &prior, 0b011));
+    ASSERT_TRUE(evaluator.evaluate(1'000'000, epoch, 1, 1, sets, 3, full));
+    ASSERT_EQ(full.pair_count, 3U);
+    EXPECT_EQ(incremental.candidate_library_hash, full.candidate_library_hash);
+    for (std::size_t pair = 0; pair < full.pair_count; ++pair) {
+        const auto & actual = incremental.pair_certifications[pair];
+        const auto & expected = full.pair_certifications[pair];
+        EXPECT_DOUBLE_EQ(actual.minimum_ad_m, expected.minimum_ad_m);
+        for (std::size_t entry = 0; entry < expected.evaluations.size(); ++entry)
+            EXPECT_DOUBLE_EQ(actual.evaluations[entry].ad_m, expected.evaluations[entry].ad_m);
+    }
+}

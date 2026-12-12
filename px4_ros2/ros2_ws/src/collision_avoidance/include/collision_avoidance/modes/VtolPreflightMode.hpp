@@ -47,6 +47,7 @@ public:
     void onActivate() override;
     void onDeactivate() override;
     void updateSetpoint(float dt_s) override;
+    void setTakeoffComplete(bool complete) { m_takeoff_complete = complete; }
 
     /* ── 외부(Executor 또는 FormationMode) 가 읽을 수 있는 값 ── */
     float getCruiseAltitudeAmsl() const { return m_cruise_altitude_amsl; }
@@ -83,6 +84,7 @@ private:
     std::array<std::atomic<bool>, collision_avoidance::types::kMaxAgents>
         m_agent_in_fw{};
     Phase m_phase{Phase::TransitionToFw};
+    bool m_takeoff_complete{false};
 
     /* 캡처값 — 천이 완료 시점에 채워짐 */
     float m_cruise_altitude_amsl{NAN};

@@ -256,7 +256,7 @@ TEST(DistributedManeuverSelectionRuntime, ExchangesIntentsAndScoresIndependently
     rclcpp::shutdown();
 }
 
-static void fiveRuntimesPublishSameJointDecision(bool graph)
+static void fiveRuntimesPublishSameJointDecision(bool graph, bool stop_output_timers = false)
 {
     if (!rclcpp::ok()) {
         int argc = 0;
@@ -288,6 +288,10 @@ static void fiveRuntimesPublishSameJointDecision(bool graph)
     params.evaluator_params.threat_half_wingspan_m = 1.072;
     params.exhaustive_test_mode = graph;
     params.interaction_graph_params.enabled = graph;
+    cs::EvaluationClock simulation_clock(false, true);
+    if (stop_output_timers) {
+        params.evaluation_clock = [&] { return simulation_clock.sample(); };
+    }
 
     std::array<std::optional<cs::ManeuverSelectionDecision>, aircraft_count>
         decisions;
@@ -312,6 +316,18 @@ static void fiveRuntimesPublishSameJointDecision(bool graph)
     for (const std::uint64_t offset : {
              0ULL, 50'000ULL, 100'000ULL,
              150'000ULL, 200'000ULL, 250'000ULL}) {
+        if (stop_output_timers && offset == 250'000ULL) {
+            // The bootstrap trajectories have arrived. From this point the
+            // proposals and the matching decisions must wake the executor.
+            auto group = node->get_node_base_interface()->get_default_callback_group();
+            std::size_t stopped = 0;
+            group->collect_all_ptrs([](auto) {}, [](auto) {}, [](auto) {},
+                [&](const rclcpp::TimerBase::SharedPtr & timer) {
+                    timer->cancel();
+                    ++stopped;
+                }, [](auto) {});
+            ASSERT_EQ(stopped, aircraft_count);
+        }
         const double elapsed_s = static_cast<double>(offset) * 1.0e-6;
         for (std::size_t aircraft = 0;
              aircraft < aircraft_count; ++aircraft) {
@@ -334,6 +350,11 @@ static void fiveRuntimesPublishSameJointDecision(bool graph)
                 (radius_m - speed_mps * elapsed_s) * unit_east,
                 -speed_mps * unit_east));
         }
+        if (stop_output_timers) {
+            // Stage each aircraft's input before advancing their shared frame.
+            spinFor(executor, std::chrono::milliseconds(10));
+            simulation_clock.observeSimulationTime(start + offset);
+        }
         spinFor(executor, std::chrono::milliseconds(80));
     }
     spinFor(executor, std::chrono::milliseconds(120));
@@ -347,15 +368,19 @@ static void fiveRuntimesPublishSameJointDecision(bool graph)
     for (std::size_t aircraft = 0; aircraft < aircraft_count; ++aircraft) {
         ASSERT_TRUE(decisions[aircraft].has_value());
         EXPECT_TRUE(decisions[aircraft]->coordination_qualified);
+        if (stop_output_timers) {
+            EXPECT_TRUE(decisions[aircraft]->proposal_consensus_confirmed);
+        }
         EXPECT_EQ(decisions[aircraft]->aircraft_count, aircraft_count);
         if (graph) {
             EXPECT_TRUE(decisions[aircraft]->proposed_component_graph);
             EXPECT_GT(decisions[aircraft]->evaluated_combination_count, 0U);
-            // Each worker must score the original transmitted library, even
-            // after four newer local refreshes and four live peer updates.
+            // The synchronized clock uses the latest complete frame before selection.
+            // The asynchronous clock uses the original transmitted library.
+            const auto expected_source = stop_output_timers ? start + 200'000ULL : start;
             for (std::size_t peer = 0; peer < aircraft_count; ++peer) {
                 EXPECT_EQ(decisions[aircraft]->selected_candidate_source_timestamps_us[peer],
-                          start);
+                          expected_source);
             }
         } else {
             EXPECT_EQ(decisions[aircraft]->evaluated_combination_count, 243U);
@@ -384,4 +409,9 @@ TEST(DistributedManeuverSelectionRuntime, FiveRuntimesPublishSameJointDecision)
 TEST(DistributedManeuverSelectionRuntime, FiveAsyncGraphRuntimesAgreeOnSevenCandidateTuple)
 {
     fiveRuntimesPublishSameJointDecision(true);
+}
+
+TEST(DistributedManeuverSelectionRuntime, ProposesAndCommitsWithoutPollingOutputTimers)
+{
+    fiveRuntimesPublishSameJointDecision(true, true);
 }

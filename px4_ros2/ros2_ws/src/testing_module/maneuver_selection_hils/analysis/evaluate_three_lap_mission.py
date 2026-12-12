@@ -10,7 +10,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-from compare_leader_follower import ALONG, SIDES, load
+from compare_leader_follower import ALONG, FORMATION_ACTIVATED, SIDES, load
 from evaluate_leader_follower_orbit import (
     COLORS,
     NAMES,
@@ -51,7 +51,7 @@ def analyze_mission(run):
     if not np.all(np.isfinite(headings)):
         raise ValueError("Missing Gazebo model headings")
     log = logs[0]
-    leader_start = wall_stamps(log, "활성화")[0]
+    leader_start = wall_stamps(log, FORMATION_ACTIVATED)[0]
     events = []
     for stamp, kind, value in re.findall(STAMP + r"mission (phase|lap)=(\w+)", log, re.MULTILINE):
         ns = int(Decimal(stamp) * 10**9)

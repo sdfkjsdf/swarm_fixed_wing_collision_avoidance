@@ -42,7 +42,7 @@ fi
 # The common evaluation epoch is the latest of the five activation times.
 evaluation_start_ns=0
 for vehicle in 0 1 2 3 4; do
-    timestamp_s=$(grep -m1 "\[Formation\] 활성화" \
+    timestamp_s=$(grep -Fm1 -e '[Formation] activated' -e '[Formation] 활성화' \
         "${LOG_DIR}/guidance_${vehicle}.log" 2>/dev/null \
         | sed -n 's/^\[[^]]*\] \[\([0-9][0-9]*\.[0-9][0-9]*\)\].*/\1/p')
     if [[ -z "${timestamp_s}" ]]; then

@@ -17,7 +17,7 @@ import numpy as np
 import rosbag2_py
 from rclpy.serialization import deserialize_message
 from rosidl_runtime_py.utilities import get_message
-from trajectory_intent_records import iter_candidate_intents
+from trajectory_intent_records import iter_candidate_intents, observation_timestamp
 from selection_timing import selection_timing_summary
 
 
@@ -322,6 +322,8 @@ def read_bag(bag: Path):
             f"/common/px4_{vehicle}/interaction_graph_diagnostics")
         selected_topics.add(
             f"/common/px4_{vehicle}/trajectory_intent")
+        selected_topics.add(f"/common/px4_{vehicle}/trajectory_intent/refresh")
+        selected_topics.add(f"/common/px4_{vehicle}/trajectory_intent/plan")
         selected_topics.add(
             f"/common/px4_{vehicle}/trajectory_intent/selected")
 
@@ -349,7 +351,7 @@ def read_bag(bag: Path):
         topic, serialized, bag_time_ns = reader.read_next()
         if topic in messages:
             message = deserialize_message(serialized, classes[topic])
-            items = iter_candidate_intents(message) if topic.endswith('/trajectory_intent') else (message,)
+            items = iter_candidate_intents(message) if topic.endswith(('/trajectory_intent', '/trajectory_intent/refresh', '/trajectory_intent/plan')) else (message,)
             messages[topic].extend((bag_time_ns, item) for item in items)
     return messages
 
@@ -454,7 +456,9 @@ def decision_records(messages, start_ns):
 def intent_records(messages):
     return [
         sorted(messages.get(f"/common/px4_{vehicle}/trajectory_intent", [])
-               + messages.get(f"/common/px4_{vehicle}/trajectory_intent/selected", []),
+               + messages.get(f"/common/px4_{vehicle}/trajectory_intent/selected", [])
+               + messages.get(f"/common/px4_{vehicle}/trajectory_intent/refresh", [])
+               + messages.get(f"/common/px4_{vehicle}/trajectory_intent/plan", []),
                key=lambda item: item[0])
         for vehicle in range(AIRCRAFT_COUNT)
     ]
@@ -1003,7 +1007,7 @@ def trajectory_intent_summary(intents, decisions, start_ns):
             message for bag_time_ns, message in all_records
             if bag_time_ns >= start_ns]
         exact_signatures = {
-            (int(message.source_timestamp_us), int(message.candidate_id),
+            (int(observation_timestamp(message)), int(message.candidate_id),
              int(message.candidate_input_revision),
              int(message.candidate_set_kind))
             for _, message in all_records
@@ -1029,12 +1033,12 @@ def trajectory_intent_summary(intents, decisions, start_ns):
             for message in evaluation_records
             if int(message.candidate_set_kind) == 1)
         source_timestamps = [
-            int(message.source_timestamp_us)
+            int(observation_timestamp(message))
             for message in evaluation_records]
         epoch_first_source_timestamp = {}
         for message in evaluation_records:
             epoch = int(message.selection_epoch)
-            timestamp = int(message.source_timestamp_us)
+            timestamp = int(observation_timestamp(message))
             if epoch not in epoch_first_source_timestamp:
                 epoch_first_source_timestamp[epoch] = timestamp
             else:
@@ -1077,7 +1081,7 @@ def formation_override_summary(log_dir, messages, intents):
         decision_times = np.asarray(
             [record[0] for record in raw_decisions], dtype=np.int64)
         exact_intents = {
-            (int(message.source_timestamp_us), int(message.candidate_id),
+            (int(observation_timestamp(message)), int(message.candidate_id),
              int(message.candidate_input_revision),
              int(message.candidate_set_kind)): message
             for _, message in intents[vehicle]

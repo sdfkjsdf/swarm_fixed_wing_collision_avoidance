@@ -11,6 +11,41 @@ namespace collision_avoidance::communication
 namespace
 {
 
+// Wake the same executor that owns FormationMode and the output queue consumer.
+class CoordinationReadyEvent final : public rclcpp::Waitable
+{
+public:
+    CoordinationReadyEvent(rclcpp::Context::SharedPtr context, std::function<void()> drain)
+    : m_guard(std::move(context)), m_drain(std::move(drain)) {}
+
+    void notify() { m_guard.trigger(); }
+
+    std::size_t get_number_of_ready_guard_conditions() override { return 1; }
+
+    void add_to_wait_set(rcl_wait_set_t * wait_set) override
+    {
+        const auto ret = rcl_wait_set_add_guard_condition(
+            wait_set, &m_guard.get_rcl_guard_condition(), &m_index);
+        if (ret != RCL_RET_OK) {
+            rclcpp::exceptions::throw_from_rcl_error(ret, "adding maneuver coordination event");
+        }
+    }
+
+    bool is_ready(rcl_wait_set_t * wait_set) override
+    {
+        return m_index < wait_set->size_of_guard_conditions
+            && wait_set->guard_conditions[m_index] == &m_guard.get_rcl_guard_condition();
+    }
+
+    std::shared_ptr<void> take_data() override { return {}; }
+    void execute(std::shared_ptr<void> &) override { m_drain(); }
+
+private:
+    rclcpp::GuardCondition m_guard;
+    std::function<void()> m_drain;
+    std::size_t m_index{};
+};
+
 selection::ManeuverSelectionWorkerParams withAircraftIdentity(
     int vehicle_id,
     int total_agent_count,
@@ -55,6 +90,7 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
         return;
     }
 
+    m_full_library_refresh = worker_params.interaction_graph_params.enabled && worker_params.exhaustive_test_mode;
     const std::string own_intent_topic =
         "/common/px4_" + std::to_string(m_vehicle_id) + "/trajectory_intent";
     const std::string belief_topic =
@@ -76,6 +112,14 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
             + "/maneuver_selection_decision",
         rclcpp::SensorDataQoS());
 
+    if (worker_params.paired_recovery_enabled) {
+        m_paired_publisher = m_node.create_publisher<PairedMessage>(
+            "/common/px4_" + std::to_string(m_vehicle_id) + "/paired_recovery", rclcpp::SensorDataQoS());
+    }
+    if (worker_params.return_permission_enabled) {
+        m_permission_publisher = m_node.create_publisher<PermissionMessage>(
+            "/common/px4_" + std::to_string(m_vehicle_id) + "/return_permission", rclcpp::SensorDataQoS());
+    }
     if (worker_params.dependency_return_enabled) {
         m_dependency_publisher = m_node.create_publisher<DependencyMessage>(
             "/common/px4_" + std::to_string(m_vehicle_id) + "/return_dependency",
@@ -95,6 +139,39 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
          remote_vehicle_id < total_agent_count; ++remote_vehicle_id) {
         if (remote_vehicle_id == m_vehicle_id) {
             continue;
+        }
+        if (m_paired_publisher) {
+            m_paired_subscriptions.push_back(m_node.create_subscription<PairedMessage>(
+                "/common/px4_" + std::to_string(remote_vehicle_id) + "/paired_recovery", rclcpp::SensorDataQoS(),
+                [this, remote_vehicle_id](PairedMessage::ConstSharedPtr m) {
+                    if (m->vehicle_id != remote_vehicle_id || m->aircraft_count != m_total_agent_count
+                        || m->peer_id != m_vehicle_id) return;
+                    selection::paired_recovery::Report r{m->stamp_us, m->episode_us, m->peer_episode_us,
+                        m->request_us, m->start_us, m->peer_id, m->requester_choice, m->responder_choice};
+                    for (unsigned i=0; i<3; ++i) {
+                        const auto *v = m->controls.data() + 4*i;
+                        r.controls[i] = {v[0],v[1],v[2],v[3]};
+                    }
+                    const auto &v=m->emergency_input;
+                    r.fallback={v[0],v[1],v[2],v[3]};
+                    m_worker.pushPairedRecovery(remote_vehicle_id, r);
+                }));
+        }
+        if (m_permission_publisher) {
+            m_permission_subscriptions.push_back(m_node.create_subscription<PermissionMessage>(
+                "/common/px4_" + std::to_string(remote_vehicle_id) + "/return_permission", rclcpp::SensorDataQoS(),
+                [this, remote_vehicle_id](PermissionMessage::ConstSharedPtr message) {
+                    if (message->vehicle_id != remote_vehicle_id || message->aircraft_count != m_total_agent_count) return;
+                    selection::ReturnPermissionReport report;
+                    report.stamp_us = message->stamp_us;
+                    report.episode_us = message->episode_us;
+                    report.request_us = message->request_us;
+                    report.requested_peers = message->requested_peers;
+                    report.grantee = message->grantee;
+                    report.granted_request_us = message->granted_request_us;
+                    report.hold_until_us = message->hold_until_us;
+                    m_worker.pushReturnPermission(remote_vehicle_id, report);
+                }));
         }
         if (m_dependency_publisher) {
             m_dependency_subscriptions.push_back(m_node.create_subscription<DependencyMessage>(
@@ -159,7 +236,8 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
                 remote_intent_topic,
                 [this, remote_vehicle_id, peer_intent_callback](
                     const estimation::TrajectoryIntentPacket & packet) {
-                    if (peer_intent_callback) peer_intent_callback(remote_vehicle_id, packet);
+                    if (peer_intent_callback && !packet.planning_observation_us)
+                        peer_intent_callback(remote_vehicle_id, packet);
                     if (!m_worker.pushRemoteIntent(
                             remote_vehicle_id, packet)) {
                         RCLCPP_WARN_THROTTLE(
@@ -324,13 +402,26 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
     m_output_timer = m_node.create_wall_timer(
         std::chrono::milliseconds(10),
         [this]() { drainWorkerOutput(); });
+    auto event = std::make_shared<CoordinationReadyEvent>(
+        m_node.get_node_base_interface()->get_context(), [this]() { drainWorkerOutput(); });
+    m_node.get_node_waitables_interface()->add_waitable(event, nullptr);
+    m_coordination_event = event;
 
-    if (!m_worker.start()) {
+    if (!m_worker.start([event, logger = m_node.get_logger()] {
+            try {
+                event->notify();
+            } catch (const rclcpp::exceptions::RCLErrorBase & error) {
+                RCLCPP_WARN_ONCE(logger, "Coordination wakeup failed; using output timer: %s",
+                                 error.formatted_message.c_str());
+            }
+        })) {
         RCLCPP_ERROR(
             m_node.get_logger(),
             "[maneuver-selection] failed to start worker for vehicle %d",
             m_vehicle_id);
         m_output_timer.reset();
+        m_node.get_node_waitables_interface()->remove_waitable(m_coordination_event, nullptr);
+        m_coordination_event.reset();
         m_airspeed_subscription.reset();
         m_belief_subscription.reset();
         m_intent_subscriptions.clear();
@@ -354,12 +445,15 @@ DistributedManeuverSelectionRuntime::DistributedManeuverSelectionRuntime(
 
 DistributedManeuverSelectionRuntime::~DistributedManeuverSelectionRuntime()
 {
+    m_worker.stop();
+    if (m_coordination_event) {
+        m_node.get_node_waitables_interface()->remove_waitable(m_coordination_event, nullptr);
+    }
     m_output_timer.reset();
     m_airspeed_subscription.reset();
     m_belief_subscription.reset();
     m_intent_subscriptions.clear();
     m_decision_subscriptions.clear();
-    m_worker.stop();
     m_decision_publisher.reset();
     m_intent_publisher.reset();
 }
@@ -505,8 +599,10 @@ void DistributedManeuverSelectionRuntime::drainWorkerOutput()
         const auto output = m_worker.tryPopOutput();
         if (!output) break;
         if (m_intent_publisher && output->intent_packet_count > 0
-            && !m_intent_publisher->publishRefresh(output->intent_packets,
-                output->intent_packet_count, output->selected_refresh)) {
+            && !(m_full_library_refresh
+                ? m_intent_publisher->publishRefresh(output->intent_packets, output->intent_packet_count,
+                    output->selected_refresh, output->selected_refresh_state)
+                : m_intent_publisher->publish(output->intent_packets, output->intent_packet_count))) {
             RCLCPP_ERROR_THROTTLE(m_node.get_logger(), *m_node.get_clock(), 1000,
                 "[maneuver-selection] inconsistent trajectory batch; not published");
         }
@@ -680,6 +776,34 @@ void DistributedManeuverSelectionRuntime::drainWorkerOutput()
                     decision.v4_candidates.status);
                 message.v4_candidate_count = static_cast<std::uint8_t>(
                     decision.v4_candidates.candidate_count);
+                if (m_paired_publisher && output->paired_report.stamp) {
+                    const auto &r=output->paired_report;
+                    PairedMessage m;
+                    m.vehicle_id=m_vehicle_id; m.aircraft_count=m_total_agent_count; m.peer_id=r.peer;
+                    m.stamp_us=r.stamp; m.episode_us=r.episode; m.peer_episode_us=r.peer_episode;
+                    m.request_us=r.request; m.start_us=r.start; m.requester_choice=r.requester_choice;
+                    m.responder_choice=r.responder_choice;
+                    for (unsigned i=0; i<3; ++i) {
+                        const auto &u=r.controls[i];
+                        const std::array<float,4> values{u.V_cmd,u.h_cmd,u.h_dot_cmd,u.a_lat_cmd};
+                        std::copy(values.begin(),values.end(),m.controls.begin()+i*4);
+                    }
+                    m.emergency_input={r.fallback.V_cmd,r.fallback.h_cmd,r.fallback.h_dot_cmd,r.fallback.a_lat_cmd};
+                    m_paired_publisher->publish(m);
+                }
+                if (m_permission_publisher && output->permission_report.stamp_us) {
+                    PermissionMessage report;
+                    report.vehicle_id = m_vehicle_id;
+                    report.aircraft_count = m_total_agent_count;
+                    report.stamp_us = output->permission_report.stamp_us;
+                    report.episode_us = output->permission_report.episode_us;
+                    report.request_us = output->permission_report.request_us;
+                    report.requested_peers = output->permission_report.requested_peers;
+                    report.grantee = output->permission_report.grantee;
+                    report.granted_request_us = output->permission_report.granted_request_us;
+                    report.hold_until_us = output->permission_report.hold_until_us;
+                    m_permission_publisher->publish(report);
+                }
                 if (m_dependency_publisher && output->dependency_report.sequence) {
                     const auto &vote = output->dependency_report;
                     DependencyMessage report;

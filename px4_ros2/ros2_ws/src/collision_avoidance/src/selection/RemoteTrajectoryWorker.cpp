@@ -108,6 +108,7 @@ bool RemoteTrajectoryWorker::reconstruct(const Request & request)
         live.selection_epoch = packet.selection_epoch;
         live.candidate_set_kind = packet.candidate_set_kind;
         live.expected_count = live.count = 1;
+        live.selected_candidate_id.reset();
         m_has_pending = true;
         return true;
     }
@@ -118,13 +119,15 @@ bool RemoteTrajectoryWorker::reconstruct(const Request & request)
                 && count <= kMaximumSafeControlCandidates
                 && packet.candidate_id < kMaximumSafeControlCandidates))) return false;
 
+    const auto observation = packet.planning_observation_us ? packet.planning_observation_us : packet.source_timestamp_us;
     const bool same_key = set.selection_epoch == packet.selection_epoch
-        && set.source_timestamp_us == packet.source_timestamp_us
+        && set.source_timestamp_us == observation
+        && set.candidates[0].planning_observation_us == packet.planning_observation_us
         && set.candidate_set_kind == packet.candidate_set_kind && set.expected_count == count;
     if (!same_key && set.count > 0
         && (packet.selection_epoch < set.selection_epoch
             || (packet.selection_epoch == set.selection_epoch
-                && packet.source_timestamp_us < set.source_timestamp_us))) return false;
+                && observation < set.source_timestamp_us))) return false;
 
     estimation::ReceivedTrajectoryIntent received;
     if (!m_receiver.receive(packet, received)) return false;
@@ -133,7 +136,7 @@ bool RemoteTrajectoryWorker::reconstruct(const Request & request)
         staging = Staging{};
         set.vehicle_id = request.vehicle_id;
         set.selection_epoch = packet.selection_epoch;
-        set.source_timestamp_us = packet.source_timestamp_us;
+        set.source_timestamp_us = observation;
         set.candidate_set_kind = packet.candidate_set_kind;
         set.expected_count = count;
     }
@@ -146,6 +149,9 @@ bool RemoteTrajectoryWorker::reconstruct(const Request & request)
     for (std::size_t i = 0; i < set.candidates.size(); ++i) {
         if (staging.occupied[i]) continue;
         staging.occupied[i] = true;
+        if (packet.selected_state == estimation::SelectedManeuverState::Standby
+            || packet.selected_state == estimation::SelectedManeuverState::Avoiding)
+            set.selected_candidate_id = packet.candidate_id;
         set.candidates[i] = received;
         if (++set.count == set.expected_count) {
             m_storage->pending = set;

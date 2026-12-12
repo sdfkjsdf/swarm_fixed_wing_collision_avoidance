@@ -39,10 +39,15 @@ int main(int argc, char * argv[])
     node->declare_parameter<std::string>(
         "avoidance_execution_policy", "amac_ad_threshold");
     node->declare_parameter<bool>("amac_active_switching_enabled", false);
+    node->declare_parameter<bool>("amac_active_switch_roll_check", false);
     node->declare_parameter<bool>("amac_full_horizon_ad_enabled", false);
     node->declare_parameter<double>("amac_release_margin_m", 0.0);
     node->declare_parameter<int>("amac_release_dwell_ms", 0);
     node->declare_parameter<bool>("amac_joint_return_enabled", false);
+    node->declare_parameter<bool>("amac_return_permission_enabled", false);
+    node->declare_parameter<bool>("amac_paired_recovery_enabled", false);
+    node->declare_parameter<bool>("amac_slew_limited_return_enabled", false);
+    node->declare_parameter<bool>("amac_rejoin_monitor_guard_enabled", false);
     node->declare_parameter<bool>("amac_dependency_return_enabled", false);
     node->declare_parameter<bool>("amac_cpa_guard_return_enabled", false);
     node->declare_parameter<std::string>("amac_recovery_mode", "disabled");
@@ -51,6 +56,7 @@ int main(int argc, char * argv[])
     node->declare_parameter<bool>("amac_dcpa_use_odometry", false);
     node->declare_parameter<bool>("amac_dcpa_use_execution_trajectory", false);
     node->declare_parameter<bool>("amac_sitl_lockstep", false);
+    node->declare_parameter<bool>("amac_plan_ahead_enabled", true);
     node->declare_parameter<std::string>("amac_evaluation_clock", "scheduled");
     node->declare_parameter<double>("amac_active_switch_cost_margin", 0.0);
     node->declare_parameter<double>(
@@ -206,6 +212,8 @@ int main(int argc, char * argv[])
             node->get_parameter("maneuver_ground_speed_command").as_double();
         params.active_switching_enabled = node->get_parameter(
             "amac_active_switching_enabled").as_bool();
+        params.active_switch_roll_check = node->get_parameter(
+            "amac_active_switch_roll_check").as_bool();
         params.active_switch_cost_margin = node->get_parameter(
             "amac_active_switch_cost_margin").as_double();
         params.active_switch_minimum_ad_margin_m = node->get_parameter(
@@ -278,6 +286,7 @@ int main(int argc, char * argv[])
         else if (recovery != "disabled") throw std::invalid_argument("Invalid amac_recovery_mode");
         params.dcpa_use_odometry = node->get_parameter("amac_dcpa_use_odometry").as_bool();
         params.sitl_lockstep = lockstep;
+        params.plan_ahead_enabled = node->get_parameter("amac_plan_ahead_enabled").as_bool();
         params.evaluation_clock = [clock] { return clock->sample(); };
         params.dcpa_use_execution_trajectory =
             node->get_parameter("amac_dcpa_use_execution_trajectory").as_bool();
@@ -288,14 +297,25 @@ int main(int argc, char * argv[])
         RCLCPP_INFO(node->get_logger(), "AMAC Recovery mode=%s compensated_belief=%d",
             recovery.c_str(), params.dcpa_use_compensated_belief);
         params.joint_return_enabled = node->get_parameter("amac_joint_return_enabled").as_bool();
+        params.paired_recovery_enabled = node->get_parameter("amac_paired_recovery_enabled").as_bool();
+        params.return_permission_enabled = node->get_parameter("amac_return_permission_enabled").as_bool();
+        params.slew_limited_return_enabled = node->get_parameter("amac_slew_limited_return_enabled").as_bool();
+        if (params.slew_limited_return_enabled && params.recovery_mode != RecoveryMode::ReachableBankFive)
+            throw std::invalid_argument("Slew-limited return requires reachable_bank_five recovery");
         params.dependency_return_enabled =
             node->get_parameter("amac_dependency_return_enabled").as_bool();
         params.cpa_guard_return_enabled =
             node->get_parameter("amac_cpa_guard_return_enabled").as_bool();
         if (params.cpa_guard_return_enabled && !params.evaluator_params.full_horizon_ad_enabled)
             throw std::invalid_argument("Guarded CPA return requires full-horizon AD");
-        if (params.joint_return_enabled + params.dependency_return_enabled + params.cpa_guard_return_enabled > 1)
+        if (params.joint_return_enabled + params.dependency_return_enabled
+            + params.cpa_guard_return_enabled + params.return_permission_enabled + params.paired_recovery_enabled > 1)
             throw std::invalid_argument("Select only one AMAC return protocol");
+        params.rejoin_monitor_guard_enabled = node->get_parameter("amac_rejoin_monitor_guard_enabled").as_bool();
+        if (params.rejoin_monitor_guard_enabled &&
+            (params.execution_policy != collision_avoidance::selection::ManeuverExecutionPolicy::AmacAdThreshold
+             || params.joint_return_enabled || params.dependency_return_enabled || params.cpa_guard_return_enabled))
+            throw std::invalid_argument("Rejoin monitor guard requires the individual AMAC return path");
         if (params.joint_return_enabled || params.dependency_return_enabled || params.cpa_guard_return_enabled) {
             if (!params.interaction_graph_params.enabled || params.release_dwell_us == 0 ||
                 params.execution_policy != collision_avoidance::selection::ManeuverExecutionPolicy::AmacAdThreshold) {
@@ -303,6 +323,13 @@ int main(int argc, char * argv[])
             }
             RCLCPP_INFO(node->get_logger(), "%s return enabled (common evaluation clock required)",
                 params.cpa_guard_return_enabled ? "CPA guard" : (params.dependency_return_enabled ? "Dependency" : "Joint"));
+        }
+        if (params.return_permission_enabled) {
+            if (!params.release_dwell_us
+                || params.execution_policy != collision_avoidance::selection::ManeuverExecutionPolicy::AmacAdThreshold) {
+                throw std::invalid_argument("Bilateral return permission requires AMAC and a positive dwell");
+            }
+            RCLCPP_INFO(node->get_logger(), "Bilateral return permission enabled (common evaluation clock required)");
         }
         params.interaction_graph_params.ad_screen_m =
             node->get_parameter(
@@ -608,21 +635,21 @@ int main(int argc, char * argv[])
 
     /* [5] PX4에 등록 — Executor 와 Formation 둘 다 doRegister() 필요 */
     RCLCPP_INFO(node->get_logger(),
-        "[main] doRegister() 시작 (vehicle_ID=%d)", vehicle_ID);
+        "[main] Starting doRegister() (vehicle_ID=%d)", vehicle_ID);
 
     if (!executor->doRegister()) {
         RCLCPP_ERROR(node->get_logger(),
-            "[main] Executor doRegister() 실패");
+            "[main] Executor doRegister() failed");
         throw std::runtime_error("Executor registration failed");
     }
     if (!formation->doRegister()) {
         RCLCPP_ERROR(node->get_logger(),
-            "[main] FormationMode doRegister() 실패");
+            "[main] FormationMode doRegister() failed");
         throw std::runtime_error("FormationMode registration failed");
     }
 
     RCLCPP_INFO(node->get_logger(),
-        "[main] doRegister() 성공 → spin 시작");
+        "[main] doRegister() succeeded; starting event loop");
 
     /* [6] 실행 */
     rclcpp::spin(node);

@@ -7,7 +7,7 @@ import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.serialization import serialize_message
-from collision_avoidance.msg import TrajectoryIntentBatch as Batch
+from collision_avoidance.msg import TrajectoryIntentRefresh as Refresh
 from relay import Relay, requested_ms
 
 
@@ -23,9 +23,9 @@ def main():
     ex=SingleThreadedExecutor()
     ex.add_node(relay)
     ex.add_node(src)
-    writer=src.create_publisher(Batch,"/common/px4_1/trajectory_intent",6)
+    writer=src.create_publisher(Refresh,"/common/px4_1/trajectory_intent/refresh",6)
     received=[]
-    src.create_subscription(Batch,"/test/pc_to_pi_delay/px4_1/trajectory_intent",received.append,6,raw=True)
+    src.create_subscription(Refresh,"/test/pc_to_pi_delay/px4_1/trajectory_intent/refresh",received.append,6,raw=True)
     def until(check):
         end=time.monotonic()+5
         while not check() and time.monotonic()<end: ex.spin_once(timeout_sec=.01)
@@ -34,7 +34,7 @@ def main():
         until(lambda: writer.get_subscription_count() and relay.outputs[1].get_subscription_count())
         original=[]
         for i in range(3):
-            msg=Batch(); msg.source_timestamp_us=127+i
+            msg=Refresh(); msg.library.source_timestamp_us=127+i
             raw=serialize_message(msg); original.append(raw); writer.publish(raw)
         until(lambda: len(received)==3)
         assert original==received, "serialized input was altered"

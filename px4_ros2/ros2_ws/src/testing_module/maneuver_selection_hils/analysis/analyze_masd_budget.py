@@ -20,7 +20,7 @@ from pyulog import ULog
 import rosbag2_py
 from rclpy.serialization import deserialize_message
 from rosidl_runtime_py.utilities import get_message
-from trajectory_intent_records import iter_candidate_intents
+from trajectory_intent_records import iter_candidate_intents, observation_timestamp
 
 HERE = Path(__file__).resolve().parent
 ROLLS = np.array([-50, -30, -15, 0, 15, 30, 50])
@@ -129,6 +129,7 @@ class Audit:
         self.out.mkdir(parents=True, exist_ok=True)
         self.native = native_library(self.out)
         self.intents = [dict() for _ in range(5)]
+        self.plan_keys = [dict() for _ in range(5)]
         self.by_candidate = [defaultdict(list) for _ in range(5)]
         self.decisions = [[] for _ in range(5)]
         self.graphs = [[] for _ in range(5)]
@@ -161,7 +162,18 @@ class Audit:
                 continue
             v = int(topic.split('/')[2].split('_')[-1])
             m = deserialize_message(data, types[topic])
-            if topic.endswith(('/trajectory_intent', '/trajectory_intent/selected')):
+            if topic.endswith('/trajectory_intent/plan'):
+                # Several observations forecast the same decision instant. Keep their
+                # provenance distinct, and index only the actual live curve for monitoring.
+                for candidate in iter_candidate_intents(m):
+                    observation = int(observation_timestamp(candidate))
+                    cid, revision = int(candidate.candidate_id), int(candidate.candidate_input_revision)
+                    key = (int(candidate.source_timestamp_us), cid, revision, observation)
+                    self.intents[v][key] = candidate
+                    self.plan_keys[v][observation, cid] = key
+                live = m.live
+                self.intents[v][(int(live.source_timestamp_us), int(live.candidate_id), int(live.candidate_input_revision))] = live
+            elif topic.endswith(('/trajectory_intent', '/trajectory_intent/selected', '/trajectory_intent/refresh')):
                 for candidate in iter_candidate_intents(m):
                     key = (int(candidate.source_timestamp_us), int(candidate.candidate_id), int(candidate.candidate_input_revision))
                     self.intents[v][key] = candidate
@@ -184,7 +196,8 @@ class Audit:
             destination.extend((stamp*1e-9, message) for stamp, message in records)
         for v in range(5):
             for key in sorted(self.intents[v]):
-                self.by_candidate[v][key[1]].append(key)
+                if len(key) == 3:
+                    self.by_candidate[v][key[1]].append(key)
             self.odometry[v] = np.array(sorted(self.odometry[v]), float)
         self.logs = [load_ulog(p) for p in self.args.ulog]
         self.published = []
@@ -208,6 +221,9 @@ class Audit:
         return out
 
     def key(self, v, source, cid, revision=None):
+        plan_key = self.plan_keys[v].get((source, cid))
+        if plan_key and (revision is None or plan_key[2] == revision):
+            return plan_key
         if revision is not None and (source, cid, revision) in self.intents[v]:
             return (source, cid, revision)
         found = [x for x in self.by_candidate[v][cid] if x[0] == source]

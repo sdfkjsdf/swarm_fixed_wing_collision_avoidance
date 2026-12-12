@@ -17,6 +17,7 @@ struct ManeuverEvaluationRequest
     bool complete{false}, exhaustive{false};
     estimation::CandidateSetKind set_kind{estimation::CandidateSetKind::LegacyRoll};
     MultiAircraftExhaustiveCandidateIntentSets candidates{};
+    std::array<estimation::TrajectoryExecutionSample, kMaximumSelectionAircraft> execution_updates{};
     std::array<std::size_t, kMaximumSelectionAircraft> counts{};
     InteractionGraphDiagnostics graph{};
     estimation::PredictInput nominal_input{};
@@ -56,6 +57,7 @@ public:
     void stop();
     ManeuverEvaluationRequest * beginRequest() noexcept;
     void submit() noexcept;
+    bool busy() const noexcept { return m_in_flight; } // owner thread only
     const ManeuverEvaluationTask * readyResult() const noexcept;
     void release() noexcept;
     // Same kernel, manually scheduled only while no evaluation thread runs.
@@ -80,6 +82,8 @@ private:
     estimation::TrajectoryIntentReceiver m_receiver;
     double m_stale_timeout_s;
     std::unique_ptr<MultiAircraftExhaustiveCandidateIntentSets> m_evaluation_candidates;
+    std::unique_ptr<PairwiseAdCertificationSet> m_previous_plan_certifications;
+    std::array<std::uint64_t, kMaximumSelectionAircraft> m_previous_plan_sources{};
     std::unique_ptr<ManeuverEvaluationTask> m_task;
     common::SpscQueue<unsigned, 1> m_requests;
     common::SpscQueue<unsigned, 1> m_results;

@@ -95,7 +95,7 @@ FormationMode::FormationMode(rclcpp::Node & node, int vehicle_id, int total_agen
                     m_ref_pos_d_mt       = msg->position[2];
                     m_ref_pos_d_valid_mt = true;
                     RCLCPP_INFO(_node.get_logger(),
-                        "[Formation] alt_hold reference 캡처: ref_z=%.2f m (NED)",
+                        "[Formation] Altitude-hold reference captured: ref_z=%.2f m (NED)",
                         m_ref_pos_d_mt);
                 }
 
@@ -412,7 +412,7 @@ void FormationMode::publishOrbitPhase(OrbitPhase phase)
 void FormationMode::onActivate()
 {
     RCLCPP_INFO(_node.get_logger(),
-        "[Formation] 활성화 (cruise alt=%.1f m, 초기 코스=%.2f rad)",
+        "[Formation] activated (cruise alt=%.1f m, initial course=%.2f rad)",
         m_cruise_altitude_amsl, m_initial_course);
 
     /* main thread 는 V_desired 를 직접 건드리지 않음. rt_thread 에 재초기화 신호만 보냄. */
@@ -454,7 +454,7 @@ void FormationMode::onDeactivate()
     }
     if (m_three_lap_leader_mt) publishOrbitPhase(OrbitPhase::Cruise);
     recordPublishedSetpoint(0.0F, 0.0F, false);
-    RCLCPP_INFO(_node.get_logger(), "[Formation] 비활성화");
+    RCLCPP_INFO(_node.get_logger(), "[Formation] deactivated");
     if (m_maneuver_activation_gate_callback_mt) {
         m_maneuver_activation_gate_callback_mt(false);
     }
@@ -488,7 +488,7 @@ void FormationMode::updateSetpoint(float /*dt_s*/)
     /* (0) VTOL 고정익 모드 확인 — FW 가 아니면 TECS 미작동 가능 */
     if (!_vtol_status->isFwMode()) {
         RCLCPP_ERROR_THROTTLE(_node.get_logger(), *_node.get_clock(), 1000,
-            "[Formation] VTOL이 고정익 모드가 아님! (state=%d) → TECS 미작동 위험",
+            "[Formation] VTOL is outside fixed-wing mode (state=%d); TECS may be inactive",
             static_cast<int>(_vtol_status->last().vehicle_vtol_state));
     }
 
@@ -852,7 +852,7 @@ void FormationMode::rt_loop()
         if (!first_push_done) {
             first_push_done = true;
             RCLCPP_INFO(_node.get_logger(),
-                "[Formation] 첫 결과 push: ground_course=%.2f "
+                "[Formation] First guidance output: ground_course=%.2f "
                 "v_cmd_ground=%.2f hr=%.2f fallback=%d",
                 out.course, out.airspeed, out.height_rate, out.is_fallback);
         }

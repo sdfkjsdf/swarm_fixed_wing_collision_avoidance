@@ -67,7 +67,9 @@ public:
         std::uint64_t ad_masd_config_version,
         const MultiAircraftExhaustiveCandidateIntentSets & candidate_sets,
         std::size_t aircraft_count,
-        PairwiseAdCertificationSet & result) const;
+        PairwiseAdCertificationSet & result,
+        const PairwiseAdCertificationSet * previous = nullptr,
+        std::uint32_t unchanged_aircraft = 0) const;
 
 private:
     ManeuverCombinationEvaluator m_pair_evaluator;

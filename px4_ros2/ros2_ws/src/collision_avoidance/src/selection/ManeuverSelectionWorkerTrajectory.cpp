@@ -196,12 +196,21 @@ bool ManeuverSelectionWorker::buildCurrentIntentSet(
     const std::size_t candidate_count = activeCandidateCount();
     estimation::PredictInput execution_input{};
     const bool execution_input_available = publishedInputAt(now_us, execution_input);
+    auto origin = now_us;
+    auto initial_state = m_latest_state;
+    auto initial_covariance = m_latest_covariance;
+    if (m_upcoming_plan && execution_input_available) {
+        origin = m_epoch_generation_timestamp_us + m_params.coordination_delay_us;
+        const estimation::TrajectoryExecutionSample sample{now_us, initial_state, initial_covariance,
+            execution_input, true};
+        if (!m_receiver.executionStateAt(sample, origin, initial_state, initial_covariance)) return false;
+    }
     for (std::size_t index = 0; index < candidate_count; ++index) {
         const bool built = m_sender.buildForSelectedCandidate(
-            now_us,
+            origin,
             m_held_candidate_ids[index],
-            m_latest_state,
-            m_latest_covariance,
+            initial_state,
+            initial_covariance,
             packets[index],
             m_selection_epoch);
         if (!built) {
@@ -209,6 +218,7 @@ bool ManeuverSelectionWorker::buildCurrentIntentSet(
             m_ownship_candidate_count = 0;
             return false;
         }
+        packets[index].planning_observation_us = origin != now_us ? now_us : 0;
         packets[index].candidate_set_size = static_cast<std::uint8_t>(
             candidate_count);
         packets[index].candidate_set_kind =
@@ -247,13 +257,14 @@ bool ManeuverSelectionWorker::buildCurrentIntentSet(
         : 0;
     const std::uint64_t freeze_cutoff_timestamp_us =
         m_epoch_generation_timestamp_us + freeze_offset_us;
-    if (m_params.interaction_graph_params.enabled
+    if (candidate_count == kExhaustiveCandidatesPerAircraft)
+        rememberCommonCandidates(m_params.vehicle_id, now_us, m_selection_epoch, received_candidates);
+    if (m_epoch_certification_candidate_sets
         && candidate_count == kExhaustiveCandidatesPerAircraft
         && now_us <= freeze_cutoff_timestamp_us) {
         const std::size_t ownship_index = static_cast<std::size_t>(
             m_params.vehicle_id);
-        // Only the first full set is sent. Later 20 Hz local refreshes must
-        // not change the library being compared by the other four workers.
+        // Without a shared control clock, retain the original epoch snapshot.
         if (!m_epoch_certification_candidate_ready[ownship_index]) {
             (*m_epoch_certification_candidate_sets)[ownship_index] =
                 received_candidates;
@@ -479,14 +490,19 @@ void ManeuverSelectionWorker::applySelectionEvaluation(
     decision.maximum_evaluated_minimum_ad_m =
         std::numeric_limits<double>::quiet_NaN();
     decision.selected_combination_safe = false;
-    decision.nominal_setpoint_available = request.nominal_available;
-    decision.nominal_setpoint_timestamp_us = request.nominal_timestamp_us;
-    decision.nominal_ground_speed_command_mps = request.nominal_available
-        ? request.nominal_input.V_cmd : std::numeric_limits<double>::quiet_NaN();
-    decision.nominal_altitude_command_m = request.nominal_available
-        ? request.nominal_input.h_cmd : std::numeric_limits<double>::quiet_NaN();
-    decision.nominal_lateral_acceleration_mps2 = request.nominal_available
-        ? request.nominal_input.a_lat_cmd : std::numeric_limits<double>::quiet_NaN();
+    auto nominal_input = request.nominal_input;
+    const bool nominal_available = m_upcoming_plan
+        ? m_has_latest_nominal && nominalPredictInput(m_latest_nominal, now_us, ownNominalAgeLimit(), nominal_input)
+        : request.nominal_available;
+    decision.nominal_setpoint_available = nominal_available;
+    decision.nominal_setpoint_timestamp_us = m_upcoming_plan && m_has_latest_nominal
+        ? m_latest_nominal.timestamp_us : request.nominal_timestamp_us;
+    decision.nominal_ground_speed_command_mps = nominal_available
+        ? nominal_input.V_cmd : std::numeric_limits<double>::quiet_NaN();
+    decision.nominal_altitude_command_m = nominal_available
+        ? nominal_input.h_cmd : std::numeric_limits<double>::quiet_NaN();
+    decision.nominal_lateral_acceleration_mps2 = nominal_available
+        ? nominal_input.a_lat_cmd : std::numeric_limits<double>::quiet_NaN();
     decision.safe_rejoin_active = m_safe_rejoin_active;
     decision.safe_rejoin_objective_applied = false;
     decision.selected_nominal_rejoin_cost =
@@ -596,7 +612,10 @@ void ManeuverSelectionWorker::applySelectionEvaluation(
                 proposed_candidate_input_revisions[aircraft_index] =
                     proposed_candidate.candidate_input_revision;
                 proposed_candidate_source_timestamps_us[aircraft_index] =
-                    proposed_candidate.source_timestamp_us;
+                    proposed_candidate.planning_observation_us ? proposed_candidate.planning_observation_us
+                    : request.execution_updates[aircraft_index].source_timestamp_us
+                        ? request.execution_updates[aircraft_index].source_timestamp_us
+                        : proposed_candidate.source_timestamp_us;
             }
             if (!proposal_library_mapping_valid) {
                 m_pending_proposal = PendingSelectionProposal{};
@@ -672,7 +691,7 @@ void ManeuverSelectionWorker::applySelectionEvaluation(
             const bool superiority_evaluated = active_command_change
                 && (current_evaluation_available
                     || mode_b_role_recertification);
-            const bool clearly_superior = superiority_evaluated
+            bool clearly_superior = superiority_evaluated
                 && m_params.active_switching_enabled
                 && ((!current_evaluation_valid
                         && current_evaluation_available
@@ -682,6 +701,14 @@ void ManeuverSelectionWorker::applySelectionEvaluation(
                     || (!current_evaluation_valid
                         && mode_b_role_recertification)
                     || clearlySuperior(current_evaluation, best));
+            const auto self = static_cast<std::size_t>(m_params.vehicle_id);
+            if (clearly_superior && m_params.active_switch_roll_check
+                && m_params.execution_policy == ManeuverExecutionPolicy::AmacAdThreshold
+                && !best.all_pairs_feasible && candidateIsValid(proposed_candidate_valid_mask, self)) {
+                const auto & candidate = candidate_sets[self][proposed_candidate_slots[self]];
+                clearly_superior = reversalPreservesSeparation(
+                    m_latest_state_timestamp_us, candidate.candidate_input);
+            }
             decision.switch_superiority_evaluated = superiority_evaluated;
             decision.switch_clearly_superior = clearly_superior;
             if (superiority_evaluated) {
@@ -750,8 +777,8 @@ void ManeuverSelectionWorker::applySelectionEvaluation(
                     proposed_candidate_valid_mask, ownship_index)) {
                 m_pending_proposal.ownship_input =
                     candidate_sets[ownship_index][ownship_slot].candidate_input;
-            } else if (request.nominal_available) {
-                m_pending_proposal.ownship_input = request.nominal_input;
+            } else if (nominal_available) {
+                m_pending_proposal.ownship_input = nominal_input;
             } else {
                 m_pending_proposal = PendingSelectionProposal{};
                 m_latest_selection_decision = decision;

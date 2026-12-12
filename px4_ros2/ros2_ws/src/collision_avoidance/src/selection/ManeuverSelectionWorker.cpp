@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <thread>
+#include <utility>
 
 namespace collision_avoidance::selection
 {
@@ -50,8 +51,19 @@ ManeuverSelectionWorker::ManeuverSelectionWorker(
   m_input_storage(std::make_unique<InputStorage>())
 {
     if (m_params.interaction_graph_params.enabled) {
-        m_epoch_certification_candidate_sets = std::make_unique<
-            MultiAircraftExhaustiveCandidateIntentSets>();
+        if (m_params.evaluation_clock && !v4CutoverMode() && m_params.exhaustive_test_mode
+            && m_params.trajectory_refresh_period_us > 0) {
+            // One epoch plus its two boundaries. Bound heap use for longer configured epochs.
+            const auto frames = m_params.candidate_refresh_period_us / m_params.trajectory_refresh_period_us;
+            if (params.plan_ahead_enabled && params.execution_policy == ManeuverExecutionPolicy::AmacAdThreshold
+                && params.coordination_delay_us == params.candidate_refresh_period_us
+                && params.trajectory_refresh_period_us < params.coordination_delay_us) {
+                m_upcoming_plan = std::make_unique<UpcomingPlan>();
+            }
+            m_common_candidate_frames.resize(std::min<std::uint64_t>(frames, 30) + 2);
+        } else {
+            m_epoch_certification_candidate_sets = std::make_unique<MultiAircraftExhaustiveCandidateIntentSets>();
+        }
     }
     if (m_params.stopped_stage_timing_enabled) {
         m_stopped_stage_timing = std::make_unique<StoppedStageTiming>();
@@ -76,7 +88,7 @@ ManeuverSelectionWorker::~ManeuverSelectionWorker()
     stop();
 }
 
-bool ManeuverSelectionWorker::start()
+bool ManeuverSelectionWorker::start(std::function<void()> on_coordination_ready)
 {
     if (!validParams(m_params)) {
         return false;
@@ -86,6 +98,7 @@ bool ManeuverSelectionWorker::start()
         return false;
     }
     try {
+        m_on_coordination_ready = std::move(on_coordination_ready);
         m_evaluation_worker.start();
         m_remote_trajectory_worker.start();
         m_thread = std::thread(&ManeuverSelectionWorker::workerLoop, this);
@@ -106,6 +119,7 @@ void ManeuverSelectionWorker::stop()
     }
     m_evaluation_worker.stop();
     m_remote_trajectory_worker.stop();
+    if (m_upcoming_plan) *m_upcoming_plan = {};
 }
 
 bool ManeuverSelectionWorker::running() const noexcept
@@ -145,7 +159,7 @@ bool ManeuverSelectionWorker::enqueueInput(const WorkerInput & input) noexcept
 {
     std::size_t partition = 0;
     if (input.kind == InputKind::RemoteDecision || input.kind == InputKind::ReturnVote
-        || input.kind == InputKind::DependencyVote) {
+        || input.kind == InputKind::DependencyVote || input.kind == InputKind::PairedRecovery) {
         const int peer = input.remote_vehicle_id;
         if (peer < 0 || peer >= m_params.total_agent_count || peer == m_params.vehicle_id) {
             return false;
@@ -245,6 +259,33 @@ bool ManeuverSelectionWorker::pushPublishedSetpoint(
         return false;
     }
     return true;
+}
+
+bool ManeuverSelectionWorker::pushPairedRecovery(int id, const paired_recovery::Report &report) noexcept
+{
+    if (!m_params.paired_recovery_enabled || id < 0 || id == m_params.vehicle_id
+        || id >= m_params.total_agent_count || report.peer != m_params.vehicle_id
+        || !paired_recovery::valid(report, m_params.trajectory_refresh_period_us)) return false;
+    WorkerInput input;
+    input.kind = InputKind::PairedRecovery;
+    input.remote_vehicle_id = id;
+    input.paired = report;
+    if (enqueueInput(input)) return true;
+    m_dropped_inputs.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+bool ManeuverSelectionWorker::pushReturnPermission(int id, const ReturnPermissionReport & report) noexcept
+{
+    if (!m_params.return_permission_enabled || id < 0 || id == m_params.vehicle_id
+        || id >= m_params.total_agent_count) return false;
+    WorkerInput input;
+    input.kind = InputKind::ReturnPermission;
+    input.remote_vehicle_id = id;
+    input.permission = report;
+    if (enqueueInput(input)) return true;
+    m_dropped_inputs.fetch_add(1, std::memory_order_relaxed);
+    return false;
 }
 
 bool ManeuverSelectionWorker::pushDependencyReport(int id, const DependencyReport & report) noexcept
@@ -430,6 +471,13 @@ bool ManeuverSelectionWorker::processPending(
                 && input->nominal.timestamp_us == frame) received_frame_target = true;
         } else if (input->kind == InputKind::PublishedSetpoint) {
             acceptPublishedSetpoint(input->published);
+        } else if (input->kind == InputKind::PairedRecovery) {
+            auto &stored = m_pair_received[input->remote_vehicle_id];
+            if (input->paired.stamp > frame || input->paired.start < frame) continue;
+            if (input->paired.stamp > stored.stamp ||
+                (input->paired.stamp == stored.stamp && input->paired.grant() && !stored.grant())) stored = input->paired;
+        } else if (input->kind == InputKind::ReturnPermission) {
+            m_return_permission.receive(input->remote_vehicle_id, input->permission);
         } else if (input->kind == InputKind::DependencyVote) {
             m_dependency_return.receive(input->remote_vehicle_id, input->dependency);
         } else if (input->kind == InputKind::ReturnVote) {
@@ -506,6 +554,7 @@ bool ManeuverSelectionWorker::processPending(
         m_has_latest_state = false;
         if (!m_params.evaluation_clock || m_evaluation_clock_fault) return finish_without_frame();
         m_evaluation_clock_fault = true;
+        if (m_upcoming_plan) *m_upcoming_plan = {};
         if (m_stopped_stage_timing)
             m_stopped_stage_timing->appendClock({frame, clock.reference_us, 0, 0,
                 clock.wall_us, clock.uncertainty_us, true, false});
@@ -555,6 +604,7 @@ bool ManeuverSelectionWorker::processPending(
         > m_params.maximum_belief_delay_us) {
         return reject_frame();
     }
+    if (m_upcoming_plan) prepareUpcomingPlan(due_time_us, run_selection_inline);
     // Both local producers use the same frame. Give the local guidance calculation
     // the first half of the existing period; a missing target never gates a peer
     // or prevents the independent emergency assessment at the cutoff.
@@ -575,7 +625,7 @@ bool ManeuverSelectionWorker::processPending(
         || (!m_epoch_evaluated && due_time_us >= m_epoch_generation_timestamp_us
             && due_time_us - m_epoch_generation_timestamp_us >= m_params.coordination_delay_us);
     const bool pending_event = retry_nominal || (consumed_input && m_pending_proposal.valid
-        && !m_pending_proposal.resolved) || m_evaluation_worker.readyResult();
+        && !m_pending_proposal.resolved) || (!m_upcoming_plan && m_evaluation_worker.readyResult());
     if (m_params.evaluation_clock && (frame_due || pending_event || m_evaluation_clock_fault)) {
         if (!prepareStateAt(due_time_us)) return reject_frame();
         m_evaluation_clock_fault = false;
@@ -597,7 +647,7 @@ bool ManeuverSelectionWorker::processPending(
     ManeuverSelectionWorkerOutput output;
     output.generated_timestamp_us = now_us;
     output.selection_epoch = m_selection_epoch;
-    bool selection_completed = consumeSelectionEvaluation(due_time_us, output);
+    bool selection_completed = !m_upcoming_plan && consumeSelectionEvaluation(due_time_us, output);
 
     // Timestamps only here; persist records after the existing output handoff.
     std::array<StageTimingRecord, 3> timing{};
@@ -614,11 +664,30 @@ bool ManeuverSelectionWorker::processPending(
         // All participants certify the frozen library at the same epoch boundary.
         // An overdue job cannot mix this frame's state with a past evaluation time.
         if (!m_params.evaluation_clock || common_evaluation_timestamp_us == now_us) {
-            submitSelectionEvaluation(common_evaluation_timestamp_us, output);
-            if (run_selection_inline) {
+            if (m_upcoming_plan) {
+                PlanSources sources{};
+                if (m_upcoming_plan->ready_before_boundary
+                    && m_upcoming_plan->submitted_target == now_us
+                    && collectPlanInputs(now_us, now_us, sources) && sources == m_upcoming_plan->submitted) {
+                    selection_completed = consumeSelectionEvaluation(now_us, output);
+                }
+                m_upcoming_plan->ready_before_boundary = false;
+            } else {
+                submitSelectionEvaluation(common_evaluation_timestamp_us, output);
+            }
+            if (!m_upcoming_plan && run_selection_inline) {
                 m_evaluation_worker.processOneForTest();
                 selection_completed |= consumeSelectionEvaluation(due_time_us, output);
             }
+        }
+        if (m_upcoming_plan && !selection_completed && m_pending_proposal.valid) {
+            // A late peer confirmation belongs to the expired proposal. Keep the
+            // last committed tuple, including its activation state.
+            m_pending_proposal = {};
+            m_latest_selection_decision.proposal_valid = false;
+            m_latest_selection_decision.proposal_consensus_confirmed = false;
+            output.decision = m_latest_selection_decision;
+            output.has_decision = true;
         }
         m_epoch_evaluated = true;
     }
@@ -748,20 +817,32 @@ bool ManeuverSelectionWorker::processPending(
             if (candidate.candidate_id != chosen) continue;
             auto packet = candidate;
             // Recovery announces a continuous command, not the latched emergency roll.
-            if (decision.recovery_active) {
-                if (!m_sender.buildForCandidateInput(now_us, chosen, decision.ownship_input,
+            const bool recovery = decision.recovery_active && decision.command_execution_requested
+                && decision.coordination_qualified && decision.ownship_candidate_valid;
+            if (recovery || candidate.planning_observation_us) {
+                const auto * input = recovery ? &decision.ownship_input : m_candidate_table.find(chosen);
+                if (!input || !m_sender.buildForCandidateInput(now_us, chosen, *input,
                         m_latest_state, m_latest_covariance, packet, m_selection_epoch)) break;
                 packet.source_execution_input = candidate.source_execution_input;
                 packet.source_execution_input_available = candidate.source_execution_input_available;
             }
             packet.candidate_set_size = 1;
             output.selected_refresh = packet;
+            using State = estimation::SelectedManeuverState;
+            if (decision.ownship_candidate_valid && decision.coordination_qualified) {
+                output.selected_refresh_state = decision.command_execution_requested
+                    ? (decision.recovery_active ? State::Recovering : State::Avoiding) : State::Standby;
+            }
             break;
         }
     }
     bool output_queued = false;
     if (output.intent_packet_count > 0 || output.has_decision) {
         output_queued = publishOutput(output);
+        if (output_queued && output.has_decision && m_on_coordination_ready
+            && (coordination_committed || (selection_completed && output.decision.proposal_valid))) {
+            m_on_coordination_ready();
+        }
     }
     if (measure) {
         const bool selection_work_recorded = m_selection_snapshot_timing.has_value()
@@ -868,7 +949,8 @@ bool ManeuverSelectionWorker::acceptPublishedSetpoint(
         && std::isfinite(u.h_dot_cmd) && std::isfinite(u.a_lat_cmd);
     m_nominal_published_us = entry.valid && !entry.avoidance ? snapshot.timestamp_us : 0;
     const auto record_execution = [&] {
-        if (m_params.dcpa_use_execution_trajectory) {
+        if (m_params.dcpa_use_execution_trajectory || m_params.active_switch_roll_check
+            || m_params.slew_limited_return_enabled) {
             m_execution_commands[m_params.vehicle_id].observe({entry.timestamp_us, entry.input,
                 static_cast<float>(entry.roll_setpoint_rad), entry.valid});
         }
@@ -1000,8 +1082,19 @@ bool ManeuverSelectionWorker::acceptRemoteCandidateSet(
         return false;
     }
     const auto index = static_cast<std::size_t>(remote_vehicle_id);
+    const bool forecast = completed.candidates[0].planning_observation_us != 0;
+    if (forecast) {
+        const auto observation = completed.source_timestamp_us;
+        const auto target = completed.candidates[0].source_timestamp_us;
+        if (!m_upcoming_plan || completed.count != kExhaustiveCandidatesPerAircraft
+            || target <= observation || target % m_params.candidate_refresh_period_us != 0
+            || target - observation > m_params.coordination_delay_us
+            || observation / m_params.candidate_refresh_period_us != completed.selection_epoch)
+            return false;
+    }
     const auto record_execution = [&] {
-        if (!m_params.dcpa_use_execution_trajectory) return;
+        if (forecast) return;
+        if (!m_params.dcpa_use_execution_trajectory && !m_params.active_switch_roll_check) return;
         const auto & intent = completed.candidates[0];
         m_execution_commands[index].observe({intent.source_timestamp_us, intent.source_execution_input,
             intent.cone.front().mean.phi_setpoint, intent.source_execution_input_available});
@@ -1015,6 +1108,10 @@ bool ManeuverSelectionWorker::acceptRemoteCandidateSet(
         record_execution();
         live.intent = completed.candidates[0];
         live.valid = true;
+        if (auto * frame = candidateFrameFor(completed.source_timestamp_us, completed.selection_epoch)) {
+            if (!(frame->ready_mask & (1U << index)))
+                frame->execution[index] = estimation::TrajectoryExecutionSample::from(live.intent);
+        }
         return true;
     }
     RemoteCandidateCache & remote_cache = m_remote_caches[index];
@@ -1052,6 +1149,18 @@ bool ManeuverSelectionWorker::acceptRemoteCandidateSet(
     }
     record_execution();
     remote_cache = completed;
+    if (completed.selected_candidate_id) {
+        auto & live = m_live_peer_intents[index];
+        const auto & selected = completed.candidates[*completed.selected_candidate_id];
+        if (selected.candidate_id == *completed.selected_candidate_id
+            && (!live.valid || live.intent.source_timestamp_us < completed.source_timestamp_us)) {
+            live.intent = selected;
+            live.valid = true;
+        }
+    }
+    if (completed.count == kExhaustiveCandidatesPerAircraft
+        && completed.candidate_set_kind == estimation::CandidateSetKind::LegacyRoll)
+        rememberCommonCandidates(index, completed.source_timestamp_us, completed.selection_epoch, completed.candidates);
     freezeRemoteCertificationCandidatesForCurrentEpoch(remote_vehicle_id);
     retain_selected(remote_cache);
     return true;
@@ -1060,7 +1169,7 @@ bool ManeuverSelectionWorker::acceptRemoteCandidateSet(
 void ManeuverSelectionWorker::freezeRemoteCertificationCandidatesForCurrentEpoch(
     int remote_vehicle_id)
 {
-    if (!m_params.interaction_graph_params.enabled
+    if (!m_epoch_certification_candidate_sets
         || remote_vehicle_id < 0
         || remote_vehicle_id >= m_params.total_agent_count
         || remote_vehicle_id == m_params.vehicle_id) {

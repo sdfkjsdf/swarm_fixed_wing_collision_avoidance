@@ -202,3 +202,17 @@ TEST(ManeuverActivationController, RequiresContinuousPermissionWithoutEntryLocko
     EXPECT_TRUE(monitor(2'000'000).just_deactivated);
     EXPECT_TRUE(controller.update(sample(2'000'001, -0.01)).just_activated);
 }
+
+TEST(ManeuverActivationController, ContinuesSafetyDwellDuringBankTransition)
+{
+    cs::ManeuverActivationController controller(100'000, 50'000);
+    ASSERT_TRUE(controller.update(sample(100'000, -1.)).just_activated);
+    auto safe = sample(150'000, 1.);
+    safe.allow_deactivation = true;
+    safe.handoff_input_reachable = false;
+    for (; safe.timestamp_us <= 250'000; safe.timestamp_us += 50'000) {
+        EXPECT_TRUE(controller.update(safe).active);
+    }
+    safe.handoff_input_reachable = true;
+    EXPECT_TRUE(controller.update(safe).just_deactivated);
+}

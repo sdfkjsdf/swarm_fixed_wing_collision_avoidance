@@ -15,12 +15,14 @@ LABELS = ('Baseline', 'Avoidance')
 SIDES = np.array([1.,1.,-1.,-1.])
 ALONG = np.array([50.,100.,50.,100.]) / np.sqrt(2.0)
 PAIRS = list(combinations(range(5),2))
+FORMATION_ACTIVATED = r"(?:activated|활성화)"
+
 
 def load(run, shadow_only, guidance='leader_follower', *, selection_disabled=False):
     activation = []
     exits = []
     overrides = []
-    pattern = re.compile(r'^\[[^\]]+\] \[([\d.]+)\].*\[Formation\] 활성화',re.M)
+    pattern = re.compile(r'^\[[^\]]+\] \[([\d.]+)\].*\[Formation\] ' + FORMATION_ACTIVATED, re.M)
     for vehicle in range(5):
         log = (run/f'guidance_{vehicle}.log').read_text(errors='replace')
         if f'{guidance} vehicle={vehicle} leader=0' not in log:
@@ -36,7 +38,7 @@ def load(run, shadow_only, guidance='leader_follower', *, selection_disabled=Fal
         if match is None:
             raise ValueError(f'{run}: aircraft {vehicle} never joined formation')
         activation.append(int(Decimal(match[1])*10**9))
-        deactivations = re.findall(r'^\[[^\]]+\] \[([\d.]+)\].*\[Formation\] 비활성화', log, re.M)
+        deactivations = re.findall(r'^\[[^\]]+\] \[([\d.]+)\].*\[Formation\] (?:deactivated|비활성화)', log, re.M)
         exits.extend(stamp for x in deactivations if (stamp := int(Decimal(x)*10**9)) >= activation[-1])
         overrides.extend(int(Decimal(x)*10**9) for x in re.findall(
             r'^\[[^\]]+\] \[([\d.]+)\].*\[Formation\] collision-avoidance override:', log, re.M))

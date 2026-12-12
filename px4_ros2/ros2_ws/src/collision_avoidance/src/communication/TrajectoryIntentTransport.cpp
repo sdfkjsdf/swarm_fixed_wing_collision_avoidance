@@ -68,6 +68,41 @@ TrajectorySample decodeCompressedMean(
         Vec3{values[15], values[16], values[17]}};
 }
 
+estimation::TrajectoryIntentPacket decodeSingle(const msg::TrajectoryIntent & message)
+{
+    estimation::TrajectoryIntentPacket p{};
+    p.source_timestamp_us = message.source_timestamp_us;
+    p.selection_epoch = message.selection_epoch;
+    p.candidate_id = message.candidate_id;
+    p.candidate_set_size = 1;
+    p.candidate_input = message.candidate_input;
+    p.candidate_input_revision = message.candidate_input_revision;
+    p.initial_state = message.initial_state;
+    p.initial_covariance = message.initial_covariance;
+    p.initial_roll_setpoint_rad = message.initial_roll_setpoint_rad;
+    p.source_execution_input = message.source_execution_input;
+    p.source_execution_input_available = message.source_execution_input_available;
+    p.compressed_mean = decodeCompressedMean(message.compressed_mean);
+    return p;
+}
+
+void encodeSingle(const estimation::TrajectoryIntentPacket & p, msg::TrajectoryIntent & message)
+{
+    message.source_timestamp_us = p.source_timestamp_us;
+    message.selection_epoch = p.selection_epoch;
+    message.candidate_id = p.candidate_id;
+    message.candidate_set_size = p.candidate_set_size;
+    message.candidate_input = p.candidate_input;
+    message.candidate_input_revision = p.candidate_input_revision;
+    message.initial_state = p.initial_state;
+    message.initial_covariance = p.initial_covariance;
+    message.initial_roll_setpoint_rad = p.initial_roll_setpoint_rad;
+    message.source_execution_input = p.source_execution_input;
+    message.source_execution_input_available = p.source_execution_input_available;
+    message.candidate_set_kind = static_cast<std::uint8_t>(p.candidate_set_kind);
+    message.compressed_mean = encodeCompressedMean(p.compressed_mean);
+}
+
 }  // namespace
 
 std::size_t requiredTrajectoryIntentHistoryDepth(
@@ -104,6 +139,7 @@ bool toRosMessage(const TrajectoryIntentPackets & packets, std::size_t count,
         const auto & packet = packets[i];
         if (packet.candidate_id >= seen.size() || seen[packet.candidate_id]
             || packet.candidate_set_size != count
+            || packet.planning_observation_us != common.planning_observation_us
             || packet.source_timestamp_us != common.source_timestamp_us
             || packet.selection_epoch != common.selection_epoch
             || packet.candidate_set_kind != common.candidate_set_kind
@@ -153,6 +189,7 @@ bool fromRosMessage(const collision_avoidance::msg::TrajectoryIntentBatch & mess
     for (std::size_t i = 0; i < count; ++i) {
         auto & packet = packets[i];
         const auto & candidate = message.candidates[i];
+        packet.selected_state = estimation::SelectedManeuverState::Unconfirmed;
         packet.source_timestamp_us = message.source_timestamp_us;
         packet.selection_epoch = message.selection_epoch;
         packet.candidate_set_size = count;
@@ -178,8 +215,10 @@ TrajectoryIntentPublisher::TrajectoryIntentPublisher(
 : m_timing(measure_transport ? std::make_unique<TrajectoryTransportTimingBuffer>() : nullptr),
   m_publisher(node.create_publisher<collision_avoidance::msg::TrajectoryIntentBatch>(
       topic_name, trajectoryIntentQos(history_depth))),
-  m_selected_publisher(node.create_publisher<msg::TrajectoryIntent>(
-      topic_name + "/selected", trajectoryIntentQos(history_depth)))
+  m_refresh_publisher(node.create_publisher<msg::TrajectoryIntentRefresh>(
+      topic_name + "/refresh", trajectoryIntentQos(history_depth))),
+  m_plan_publisher(node.create_publisher<msg::TrajectoryIntentPlan>(
+      topic_name + "/plan", trajectoryIntentQos(history_depth)))
 {
 }
 
@@ -203,40 +242,64 @@ bool TrajectoryIntentPublisher::publish(const TrajectoryIntentPackets & packets,
 }
 
 bool TrajectoryIntentPublisher::publishRefresh(const TrajectoryIntentPackets & packets,
-    std::size_t count, const std::optional<estimation::TrajectoryIntentPacket> & selected)
+    std::size_t count, const std::optional<estimation::TrajectoryIntentPacket> & selected,
+    estimation::SelectedManeuverState state)
 {
-    if (!selected || count != packets.size()
-        || packets.front().candidate_set_kind != estimation::CandidateSetKind::LegacyRoll)
+    using State = estimation::SelectedManeuverState;
+    if (count != packets.size() || packets.front().candidate_set_kind != estimation::CandidateSetKind::LegacyRoll)
         return publish(packets, count);
-    const auto & p = *selected;
-    if (p.selection_epoch != packets.front().selection_epoch
-        || p.source_timestamp_us != packets.front().source_timestamp_us
-        || p.candidate_set_size != 1 || p.candidate_id >= packets.size()
-        || p.candidate_set_kind != estimation::CandidateSetKind::LegacyRoll) return false;
-    if (!m_published_epoch || *m_published_epoch != p.selection_epoch) {
-        if (!publish(packets, count)) return false;
-        m_published_epoch = p.selection_epoch;
+    if (packets.front().planning_observation_us) {
+        msg::TrajectoryIntentPlan plan;
+        if (!selected || selected->planning_observation_us || selected->candidate_set_size != 1
+            || selected->source_timestamp_us != packets.front().planning_observation_us
+            || selected->selection_epoch != packets.front().selection_epoch
+            || selected->source_timestamp_us >= packets.front().source_timestamp_us
+            || !toRosMessage(packets, count, plan.library)) return false;
+        encodeSingle(*selected, plan.live);
+        plan.maneuver_state = static_cast<std::uint8_t>(state);
+        const auto sent_ns = m_timing ? wallNowNs() : 0;
+        m_plan_publisher->publish(plan);
+        if (m_timing) for (const auto & p : packets)
+            m_timing->append({p.planning_observation_us, p.selection_epoch, p.candidate_input_revision,
+                sent_ns, 0, 0, p.candidate_id});
         return true;
     }
-    // A fixed seven-slot batch would serialize all seven slots, even with count=1.
-    msg::TrajectoryIntent message;
-    message.source_timestamp_us = p.source_timestamp_us;
-    message.selection_epoch = p.selection_epoch;
-    message.candidate_id = p.candidate_id;
-    message.candidate_set_size = 1;
-    message.candidate_set_kind = static_cast<std::uint8_t>(p.candidate_set_kind);
-    message.candidate_input = p.candidate_input;
-    message.candidate_input_revision = p.candidate_input_revision;
-    message.initial_state = p.initial_state;
-    message.initial_covariance = p.initial_covariance;
-    message.initial_roll_setpoint_rad = p.initial_roll_setpoint_rad;
-    message.source_execution_input = p.source_execution_input;
-    message.source_execution_input_available = p.source_execution_input_available;
-    message.compressed_mean = encodeCompressedMean(p.compressed_mean);
+    msg::TrajectoryIntentRefresh message;
+    if (!toRosMessage(packets, count, message.library) || state > State::Recovering
+        || (!selected && state != State::Unconfirmed)) return false;
+    message.maneuver_state = static_cast<std::uint8_t>(state);
+    if (selected) {
+        const auto & p = *selected;
+        const auto & shared = packets.front();
+        if (p.selection_epoch != shared.selection_epoch || p.source_timestamp_us != shared.source_timestamp_us
+            || p.candidate_set_size != 1 || p.candidate_set_kind != shared.candidate_set_kind
+            || p.candidate_id >= count || !sameBits(p.initial_state, shared.initial_state)
+            || !sameBits(p.initial_covariance, shared.initial_covariance)
+            || !sameBits(p.initial_roll_setpoint_rad, shared.initial_roll_setpoint_rad)
+            || !sameBits(p.source_execution_input, shared.source_execution_input)
+            || p.source_execution_input_available != shared.source_execution_input_available) return false;
+        message.selected_candidate_id = p.candidate_id;
+        if (state == State::Recovering) {
+            message.recovery_trajectory.resize(1);
+            auto & recovery = message.recovery_trajectory.front();
+            recovery.candidate_id = p.candidate_id;
+            recovery.candidate_input = p.candidate_input;
+            recovery.candidate_input_revision = p.candidate_input_revision;
+            recovery.compressed_mean = encodeCompressedMean(p.compressed_mean);
+        } else {
+            const auto & candidates = message.library.candidates;
+            const auto it = std::find_if(candidates.begin(), candidates.end(),
+                [&](const auto & c) { return c.candidate_id == p.candidate_id; });
+            if (it == candidates.end() || it->candidate_input_revision != p.candidate_input_revision
+                || !sameBits(it->candidate_input, p.candidate_input)
+                || !sameBits(it->compressed_mean, encodeCompressedMean(p.compressed_mean))) return false;
+        }
+    }
     const auto sent_ns = m_timing ? wallNowNs() : 0;
-    m_selected_publisher->publish(message);
-    if (m_timing) m_timing->append({p.source_timestamp_us, p.selection_epoch,
-        p.candidate_input_revision, sent_ns, 0, 0, p.candidate_id});
+    m_refresh_publisher->publish(message);
+    if (m_timing) for (const auto & p : packets)
+        m_timing->append({p.source_timestamp_us, p.selection_epoch, p.candidate_input_revision,
+            sent_ns, 0, 0, p.candidate_id});
     return true;
 }
 
@@ -280,6 +343,68 @@ TrajectoryIntentSubscription::TrajectoryIntentSubscription(
                     }
                 }
             });
+    m_refresh_subscription = node.create_subscription<msg::TrajectoryIntentRefresh>(
+        topic_name + "/refresh", trajectoryIntentQos(history_depth),
+        [this, callback](msg::TrajectoryIntentRefresh::ConstSharedPtr message,
+                         const rclcpp::MessageInfo & info) {
+            using State = estimation::SelectedManeuverState;
+            const auto received_ns = m_timing ? wallNowNs() : 0;
+            const auto & lib = message->library;
+            const auto state = static_cast<State>(message->maneuver_state);
+            const auto id = message->selected_candidate_id;
+            TrajectoryIntentPackets packets{};
+            if (lib.candidate_set_size != packets.size() || id >= packets.size()
+                || lib.candidate_set_kind != static_cast<std::uint8_t>(estimation::CandidateSetKind::LegacyRoll)
+                || state > State::Recovering
+                || message->recovery_trajectory.size() != (state == State::Recovering ? 1U : 0U)
+                || (state == State::Recovering && message->recovery_trajectory.front().candidate_id != id)
+                || !fromRosMessage(lib, packets)) return;
+            for (auto & p : packets) {
+                if (p.candidate_id == id && state != State::Recovering) p.selected_state = state;
+                if (callback) callback(p);
+                if (m_timing) {
+                    const auto & meta = info.get_rmw_message_info();
+                    m_timing->append({p.source_timestamp_us, p.selection_epoch, p.candidate_input_revision,
+                        received_ns, meta.source_timestamp, meta.received_timestamp, p.candidate_id});
+                }
+            }
+            if (callback && state == State::Recovering) {
+                const auto & recovery = message->recovery_trajectory.front();
+                auto p = packets.front();
+                p.candidate_set_size = 1;
+                p.candidate_id = id;
+                p.selected_state = state;
+                p.candidate_input_revision = recovery.candidate_input_revision;
+                p.candidate_input = recovery.candidate_input;
+                p.compressed_mean = decodeCompressedMean(recovery.compressed_mean);
+                callback(p);
+            }
+        });
+    m_plan_subscription = node.create_subscription<msg::TrajectoryIntentPlan>(
+        topic_name + "/plan", trajectoryIntentQos(history_depth),
+        [this, callback](msg::TrajectoryIntentPlan::ConstSharedPtr plan, const rclcpp::MessageInfo & info) {
+            const auto & lib = plan->library;
+            const auto & live = plan->live;
+            TrajectoryIntentPackets packets{};
+            if (!callback || !live.source_timestamp_us || live.source_timestamp_us >= lib.source_timestamp_us
+                || live.selection_epoch != lib.selection_epoch || live.candidate_set_size != 1
+                || live.candidate_id >= packets.size() || live.candidate_set_kind != 0 || lib.candidate_set_kind != 0
+                || lib.candidate_set_size != packets.size() || plan->maneuver_state > msg::TrajectoryIntentRefresh::RECOVERING
+                || !fromRosMessage(lib, packets)) return;
+            auto current = decodeSingle(live);
+            current.selected_state = static_cast<estimation::SelectedManeuverState>(plan->maneuver_state);
+            callback(current);
+            const auto received_ns = m_timing ? wallNowNs() : 0;
+            for (auto & p : packets) {
+                p.planning_observation_us = live.source_timestamp_us;
+                callback(p);
+                if (m_timing) {
+                    const auto & meta = info.get_rmw_message_info();
+                    m_timing->append({p.planning_observation_us,p.selection_epoch,p.candidate_input_revision,
+                        received_ns,meta.source_timestamp,meta.received_timestamp,p.candidate_id});
+                }
+            }
+        });
     m_selected_subscription = node.create_subscription<msg::TrajectoryIntent>(
         topic_name + "/selected", trajectoryIntentQos(history_depth),
         [this, callback = std::move(callback)](msg::TrajectoryIntent::ConstSharedPtr message,
@@ -289,19 +414,7 @@ TrajectoryIntentSubscription::TrajectoryIntentSubscription(
                 || message->candidate_id >= estimation::kManeuverCandidateCount
                 || message->candidate_set_kind != static_cast<std::uint8_t>(
                     estimation::CandidateSetKind::LegacyRoll)) return;
-            estimation::TrajectoryIntentPacket p{};
-            p.source_timestamp_us = message->source_timestamp_us;
-            p.selection_epoch = message->selection_epoch;
-            p.candidate_id = message->candidate_id;
-            p.candidate_set_size = 1;
-            p.candidate_input = message->candidate_input;
-            p.candidate_input_revision = message->candidate_input_revision;
-            p.initial_state = message->initial_state;
-            p.initial_covariance = message->initial_covariance;
-            p.initial_roll_setpoint_rad = message->initial_roll_setpoint_rad;
-            p.source_execution_input = message->source_execution_input;
-            p.source_execution_input_available = message->source_execution_input_available;
-            p.compressed_mean = decodeCompressedMean(message->compressed_mean);
+            const auto p = decodeSingle(*message);
             if (callback) callback(p);
             if (m_timing) {
                 const auto & meta = info.get_rmw_message_info();

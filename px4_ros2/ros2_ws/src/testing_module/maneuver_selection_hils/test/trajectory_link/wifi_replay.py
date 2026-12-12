@@ -59,9 +59,14 @@ def run(args):
         batches=[]
         with sqlite3.connect(f"file:{args.bag}?mode=ro",uri=True) as db:
             for src in range(1,5):
+                base=f"/common/px4_{src}/trajectory_intent"
+                topic = next((base + suffix for suffix in ("/plan", "/refresh", "")
+                              if db.execute("SELECT 1 FROM messages WHERE topic_id="
+                                            "(SELECT id FROM topics WHERE name=?) LIMIT 1",
+                                            (base + suffix,)).fetchone()), base)
                 rows=[r[0] for r in db.execute("SELECT data FROM messages WHERE topic_id="
                     "(SELECT id FROM topics WHERE name=?) ORDER BY timestamp LIMIT 500",
-                    (f"/common/px4_{src}/trajectory_intent",))]
+                    (topic,))]
                 if len(rows)<500: raise RuntimeError("short recorded trajectory stream")
                 batches.append(rows)
         sent={}; pending=[]; seq=0
