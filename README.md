@@ -6,6 +6,17 @@ PX4 SITL과 ROS 2를 이용해 VTOL/fixed-wing 군집 비행, 궤적 예측 및 
 현재 ROS 2 개발 환경은 Ubuntu 22.04, ROS 2 Humble, Gazebo Classic 11,
 PX4 SITL을 기준으로 한다.
 
+## Raspberry Pi 5에서 시작하기
+
+64비트 Linux와 Docker가 있는 파이에서 저장소를 내려받은 뒤 최상위 폴더에서 실행한다.
+
+```bash
+bash px4_ros2/ros2_ws/docker/build_pi.sh
+```
+
+파이 빌드에 필요한 두 저장소를 지정 버전으로 받아 ARM64 이미지를 만들고 설치 상태를 점검한다.
+[파이 빌드 안내](px4_ros2/ros2_ws/docker/README.md)에 12월 탑재 버전 선택과 로컬 소스 사용 방법이 있다.
+
 ## 연구 목표
 
 1. flocking 기반 군집 비행 구현
@@ -22,7 +33,7 @@ PX4 SITL을 기준으로 한다.
 | `px4_ros2/ros2_ws/src/testing_module/analysis_tools` | 시험 CSV 분석과 비교 도구 |
 | `px4_ros2/ros2_ws/px4_dependencies.repos` | 검증된 ROS 2 외부 의존성 버전 |
 | `px4_ros2/ros2_ws/md_file` | 배포, 구조, 데이터 흐름 및 알고리즘 문서 |
-| `px4_ros2/RPI_5_docker_images` | Raspberry Pi 5 배포용 Docker 관련 파일 |
+| `px4_ros2/ros2_ws/docker` | Raspberry Pi 5용 ARM64 이미지 제작과 설치 확인 |
 | `Theoretical_background` | 제어 및 충돌 회피 이론 자료 |
 | `cpp`, `simulinke_prototype`, `symbolic_derivation` | 초기 구현, 프로토타입 및 수식 유도 |
 
@@ -36,7 +47,7 @@ ROS 2 워크스페이스의 자세한 설명은
 | OS | Ubuntu 22.04 Jammy |
 | ROS | ROS 2 Humble |
 | Simulator | Gazebo Classic 11.10 |
-| PX4-Autopilot | `ffd670b54cf33fe2eb3ed3f97adc40790ea05235` |
+| PX4-Autopilot | `33fac9f851f7655eab3c2ef062f20d406c8a29ea` |
 | Micro XRCE-DDS Agent | `v2.4.2` |
 | `px4_msgs` | `f7741616e14c8330b54acdaf8daf382750896081` |
 | `px4_ros_com` | `86e9aeb20e55a4673fa8a9f1c29ea06a6c5ad1af` |
@@ -76,9 +87,9 @@ cd ~/workspace/swarm-fixed-wing
 git clone https://github.com/sdfkjsdf/swarm_fixed_wing_collision_avoidance.git \
   source/swarm_fixed_wing_collision_avoidance
 
-git clone https://github.com/PX4/PX4-Autopilot.git firmware/PX4-Autopilot
+git clone -b feature/trajectory-belief-covariance https://github.com/sdfkjsdf/PX4-Autopilot.git firmware/PX4-Autopilot
 git -C firmware/PX4-Autopilot checkout \
-  ffd670b54cf33fe2eb3ed3f97adc40790ea05235
+  33fac9f851f7655eab3c2ef062f20d406c8a29ea
 git -C firmware/PX4-Autopilot submodule update --init --recursive
 
 ln -s \
@@ -89,7 +100,7 @@ ln -s \
   ~/workspace/swarm-fixed-wing/ros2_ws/src/testing_module
 
 cd ~/workspace/swarm-fixed-wing/ros2_ws
-vcs import src < \
+vcs import . < \
   ../source/swarm_fixed_wing_collision_avoidance/px4_ros2/ros2_ws/px4_dependencies.repos
 ```
 

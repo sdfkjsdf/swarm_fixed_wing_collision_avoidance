@@ -26,7 +26,7 @@ sudo apt install -y \
   ros-humble-ros-base ros-humble-eigen3-cmake-module
 
 cd px4_ros2/ros2_ws
-vcs import src < px4_dependencies.repos
+vcs import . < px4_dependencies.repos
 source /opt/ros/humble/setup.bash
 ```
 
