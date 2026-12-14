@@ -16,13 +16,13 @@ body_pose = re.compile(pose.pattern + r' orientation \{ x: ([^ ]+) y: ([^ ]+) z:
 with output.open('x', buffering=1) as handle, subprocess.Popen(
     ['stdbuf', '-oL', 'gz', 'topic', '-e', '/gazebo/default/pose/info', '-u'],
     stdout=subprocess.PIPE, text=True) as subscriber:
-    signal.signal(signal.SIGTERM, lambda *_: subscriber.terminate())
     writer = csv.writer(handle)
     writer.writerow(['receive_wall_ns','sim_s'] +
                     [f'{axis}{i}' for i in range(5) for axis in ('north','east','down')] +
                     ([f'nose_yaw_enu_rad{i}' for i in range(5)] if with_headings else []))
     previous = -1.0
     try:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         for line in subscriber.stdout:
             receive = time.time_ns()
             match = stamp.match(line)
@@ -45,4 +45,9 @@ with output.open('x', buffering=1) as handle, subprocess.Popen(
                 writer.writerow([receive, f'{t:.9f}'] + [v for i in range(5) for v in positions[i]] + headings)
                 previous = t
     finally:
-        subscriber.terminate()
+        # Gazebo Classic's topic CLI handles SIGINT and can ignore SIGTERM.
+        subscriber.send_signal(signal.SIGINT)
+        try:
+            subscriber.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            subscriber.kill()

@@ -2,6 +2,11 @@
 
 # Run one headless five-aircraft point-convergence case, record first, then
 # generate all metrics and the MP4 from the completed bag.
+# A namespace supervisor can pass down an ignored SIGTERM. Bash cannot trap it
+# in that process, and its children would ignore the test's own shutdown signal.
+if [[ $(trap -p TERM) == "trap -- '' SIGTERM" ]]; then
+    exec env --default-signal=TERM bash "${BASH_SOURCE[0]}" "$@"
+fi
 set -o pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -248,18 +253,46 @@ AGENT_LIB_DIR=${MICRO_XRCE_AGENT_LIB_DIR:-$(dirname "${AGENT_BIN}")/../lib}
 GUIDANCE_RUNNER=$(ros2 pkg prefix collision_avoidance)/lib/collision_avoidance/run_guidance_vehicle.sh
 AGENT_PIDS=()
 GUIDANCE_PIDS=()
+GUIDANCE_IDS=()
 CLOCK_PID=""
 SIM_PID=""
 BAG_PID=""
 TRUTH_PID=""
 CLEANED=0
 
+require_running() {
+    local label=$1 pid=$2 status=0
+    kill -0 "$pid" 2>/dev/null && return 0
+    wait "$pid" 2>/dev/null || status=$?
+    if [[ "$pid" == "$BAG_PID" ]]; then BAG_PID=""; fi
+    echo "[run] ERROR: $label exited before the end of the test (status $status, $(date -Is))." >&2
+    exit 1
+}
+
+check_processes() {
+    local i
+    require_running "rosbag recorder" "$BAG_PID"
+    require_running "simulation launcher" "$SIM_PID"
+    for i in "${!GUIDANCE_PIDS[@]}"; do
+        require_running "vehicle ${GUIDANCE_IDS[i]} guidance" "${GUIDANCE_PIDS[i]}"
+    done
+    for i in "${!AGENT_PIDS[@]}"; do
+        require_running "vehicle $i XRCE agent" "${AGENT_PIDS[i]}"
+    done
+    if [[ -n "$TRUTH_PID" ]]; then require_running "Gazebo position recorder" "$TRUTH_PID"; fi
+    if [[ -n "$CLOCK_PID" ]]; then require_running "onboard clock bridge" "$CLOCK_PID"; fi
+}
+
 stop_bag() {
-    if [[ -n "${BAG_PID}" ]] && kill -0 "${BAG_PID}" 2>/dev/null; then
-        kill -INT "${BAG_PID}" 2>/dev/null || true
-        wait "${BAG_PID}" 2>/dev/null || true
-    fi
+    [[ -n "$BAG_PID" ]] || return 0
+    local status=0 requested=0
+    if kill -INT "$BAG_PID" 2>/dev/null; then requested=1; fi
+    wait "$BAG_PID" 2>/dev/null || status=$?
     BAG_PID=""
+    if (( !requested || (status != 0 && status != 130) )); then
+        echo "[run] ERROR: rosbag recorder did not finish normally (status $status)." >&2
+        return 1
+    fi
 }
 
 cleanup() {
@@ -291,7 +324,9 @@ cleanup() {
         wait "${pid}" 2>/dev/null || true
     done
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ ! -x "${AGENT_BIN}" ]]; then
     echo "[run] ERROR: MicroXRCEAgent not executable: ${AGENT_BIN}"
@@ -446,6 +481,7 @@ else
 fi
 BAG_PID=$!
 sleep 2
+check_processes
 
 launch_guidance() {
     local vehicle=$1
@@ -472,6 +508,7 @@ launch_guidance() {
         "$@" "${launcher}" "${vehicle}" 5 \
         > "${LOG_DIR}/guidance_${vehicle}.log" 2>&1 &
     GUIDANCE_PIDS+=($!)
+    GUIDANCE_IDS+=("$vehicle")
 }
 
 for vehicle in "${LOCAL_GUIDANCE_IDS[@]}"; do
@@ -494,6 +531,7 @@ fi
 echo "[run] waiting for all five guidance nodes to register"
 REGISTERED=0
 for attempt in $(seq 1 25); do
+    check_processes
     registered_count=0
     for vehicle in 0 1 2 3 4; do
         if grep -Fq -e 'doRegister() succeeded' -e 'doRegister() 성공' \
@@ -506,15 +544,6 @@ for attempt in $(seq 1 25); do
         echo "[run] all guidance nodes registered after ${attempt}s"
         break
     fi
-    for pid in "${GUIDANCE_PIDS[@]}"; do
-        if ! kill -0 "${pid}" 2>/dev/null; then
-            echo "[run] ERROR: a guidance node exited before registration"
-            for vehicle in 0 1 2 3 4; do
-                tail -20 "${LOG_DIR}/guidance_${vehicle}.log" 2>/dev/null || true
-            done
-            exit 1
-        fi
-    done
     sleep 1
 done
 if [[ ${REGISTERED} -ne 1 ]]; then
@@ -522,30 +551,24 @@ if [[ ${REGISTERED} -ne 1 ]]; then
     exit 1
 fi
 
-if [[ "${TRAFFIC_PATTERN}" == leader_follower_sweep ]]; then
-    deadline=$((SECONDS + RUN_DURATION_SECONDS))
-    while (( SECONDS < deadline )); do
-        if grep -q 'ellipse lap complete' "${LOG_DIR}/guidance_0.log"; then
-            sleep 5
-            break
-        fi
-        sleep 2
-    done
-elif [[ "${TRAFFIC_PATTERN}" == leader_follower_departure ]]; then
-    deadline=$((SECONDS + RUN_DURATION_SECONDS))
-    while (( SECONDS < deadline )); do
-        if grep -q 'route=large_orbit' "${LOG_DIR}/guidance_0.log"; then
+deadline=$((SECONDS + RUN_DURATION_SECONDS))
+route_tail=false
+while (( SECONDS < deadline )); do
+    check_processes
+    if [[ "$route_tail" == false ]]; then
+        if [[ "$TRAFFIC_PATTERN" == leader_follower_sweep ]] && grep -q 'ellipse lap complete' "$LOG_DIR/guidance_0.log"; then
+            deadline=$((SECONDS + 5))
+            route_tail=true
+        elif [[ "$TRAFFIC_PATTERN" == leader_follower_departure ]] && grep -q 'route=large_orbit' "$LOG_DIR/guidance_0.log"; then
             # A 650 m circle at nominal 20 m/s takes 204 s. Record one full circuit.
-            remaining=$((deadline - SECONDS))
-            sleep "$((remaining < 225 ? remaining : 225))"
-            break
+            if (( SECONDS + 225 < deadline )); then deadline=$((SECONDS + 225)); fi
+            route_tail=true
         fi
-        sleep 3
-    done
-else
-    sleep "${RUN_DURATION_SECONDS}"
-fi
-stop_bag
+    fi
+    sleep 1
+done
+check_processes
+stop_bag || exit 1
 cleanup
 trap - EXIT INT TERM
 

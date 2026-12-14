@@ -39,8 +39,12 @@ if [[ ( "${RECORD_JOINT_RETURN:-false}" == "true" || "${RECORD_DEPENDENCY_RETURN
     export PYTHONPATH="${JOINT_RETURN_OVERLAY}/lib/rosidl_generator_py:${PYTHONPATH:-}"
 fi
 
+# Keep the recorder off the Fast DDS shared-memory transport used by local flight nodes.
+export FASTDDS_BUILTIN_TRANSPORTS=UDPv4
+# The resilient SQLite profile uses WAL so a read-only progress query can overlap a write.
 exec ros2 bag record \
     --storage sqlite3 \
+    --storage-preset-profile resilient \
     --output "${OUTPUT_DIR}" \
     --max-cache-size 104857600 \
     "${TOPICS[@]}"

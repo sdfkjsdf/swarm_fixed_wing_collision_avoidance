@@ -5,6 +5,7 @@
     amac_release_margin_m: 1.0
     amac_release_dwell_ms: 250
     amac_active_switching_enabled: true
+    amac_active_switch_roll_check: true
     amac_active_switch_cost_margin: 0.01
     amac_active_switch_minimum_ad_margin_m: 1.0
     positive_margin_filter_enabled: false
@@ -14,4 +15,4 @@
     amac_sitl_lockstep: false
     amac_evaluation_clock: synchronized
     amac_dcpa_use_odometry: true
-    amac_dcpa_use_execution_trajectory: true
+    amac_dcpa_use_execution_trajectory: false
